@@ -37,6 +37,21 @@ def test_cpu_thresholds_and_recovery_hysteresis() -> None:
     assert control.cpu_seconds(111.7) == 0
 
 
+@pytest.mark.parametrize("window", [1.0, 60.0, 1e9, 1e300])
+def test_bucket_width_is_finite_and_positive_across_valid_windows(window: float) -> None:
+    control = OverheadController(ResourceConfig(cpu_budget_window_seconds=window))
+    assert control._bucket_width == window / 60
+    assert 0 < control._bucket_width < float("inf")
+    control.record_cpu(0.001, 5.0)
+    assert control.cpu_seconds(5.0) == pytest.approx(0.001)
+
+
+def test_bucket_width_guard_rejects_configs_that_bypass_validation() -> None:
+    unvalidated = ResourceConfig.model_construct(cpu_budget_window_seconds=5e-324)
+    with pytest.raises(ValueError, match="bucket width"):
+        OverheadController(unvalidated)
+
+
 def test_memory_thresholds_and_incomplete_estimates_fail_closed() -> None:
     control = OverheadController(ResourceConfig(managed_state_budget_bytes=1000))
     control.set_managed_size(ManagedSize(800, True), 0)

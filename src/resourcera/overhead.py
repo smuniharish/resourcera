@@ -59,6 +59,8 @@ class OverheadController:
     def __init__(self, config: ResourceConfig) -> None:
         self._config = config
         self._bucket_width = config.cpu_budget_window_seconds / 60
+        if not math.isfinite(self._bucket_width) or self._bucket_width <= 0:
+            raise ValueError("cpu_budget_window_seconds must give a finite, positive bucket width")
         self._buckets: deque[tuple[int, float, float]] = deque()
         self._cpu_seconds = 0.0
         self._bootstrap_seconds = 0.0

@@ -1,9 +1,15 @@
 # Configuration
 
-Pass a `ResourceConfig` explicitly. RESOURCERA does not read its own environment
-variables; applications may parse their environment and pass validated settings.
-It is the sole source of manager configuration; constructor keyword overrides are
-not accepted.
+`ResourceConfig` is the sole source of manager configuration; constructor keyword
+overrides are not accepted. Passing it is optional: `ResourceManager()` is
+equivalent to `ResourceManager(ResourceConfig())` and uses the defaults listed
+below and in the [API reference](../api/index.md) (machine scope, 2-second
+CPU/memory and 10-second disk/network sampling, 5-minute inventory, a 10% safety
+margin, at most 64 concurrent admissions and 128 waiters). Pass a
+`ResourceConfig` to change any setting. RESOURCERA does not read its own
+environment variables; applications may parse their environment and pass
+validated settings. Anything other than a `ResourceConfig` or `None` raises
+`TypeError`.
 
 ```python
 from resourcera import ResourceConfig, ResourceManager
@@ -23,6 +29,25 @@ The default attributable CPU budget is 1% of one logical CPU over 60 seconds;
 estimated retained telemetry state is limited to 16 MiB. Bootstrap work has a
 separately reported bounded allowance. These are control targets for attributable
 work, not an operating-system CPU or memory quota.
+
+## Interval and window minimums
+
+Intervals and windows must be finite numbers at or above these minimums; zero,
+negative, NaN, infinite and smaller values fail validation when `ResourceConfig`
+is constructed, before any sampling starts. Values are not clamped.
+
+| Setting | Default | Minimum | Rationale |
+| --- | --- | --- | --- |
+| `cpu_memory_interval_seconds` | 2 | 0.05 | Utilization deltas need several OS timer ticks (about 10–16 ms). |
+| `disk_network_interval_seconds` | 10 | 0.05 | Same counter-delta resolution limit as CPU sampling. |
+| `inventory_interval_seconds` | 300 | 1 | Inventory is a slow, comparatively expensive probe. |
+| `cpu_budget_window_seconds` | 60 | 1 | The window is tracked in 60 buckets, so each bucket is at least 1/60 s. |
+| `concurrency_adjustment_interval_seconds` | 2 | 0.01 | Bounds controller re-evaluation to 100 per second. |
+
+Very short intervals are valid but spend more of the attributable CPU budget;
+the strict overhead policy then slows sampling. Other durations, such as
+`provider_timeout_seconds` and remote controller windows, must be finite and
+positive.
 
 Set `coordination_database` to an **absolute local file path** to enable
 cooperating-process SQLite leases. Disk read/write and combined network capacity

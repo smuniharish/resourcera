@@ -25,5 +25,11 @@
 - **Slots are rejected with "waiter queue is full":** raise `max_waiters` or apply
   backpressure earlier. Waiting is deliberately bounded.
 
+- **`container_id` is `None` inside a container:** the cgroup path does not name
+  a recognized runtime ID, often because of a private cgroup namespace. Check
+  `snapshot.cgroup_path`; see [CPU, memory, and containers](cpu-memory.md).
+- **`ValidationError` for an interval:** sampling intervals and windows have
+  documented [minimums](../getting-started/configuration.md#interval-and-window-minimums).
+
 Provider detail and Python logging explain failures; do not substitute zeros for
 missing values.

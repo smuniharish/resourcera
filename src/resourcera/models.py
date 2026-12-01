@@ -263,7 +263,13 @@ class OverheadMetrics(FrozenModel):
 
 
 class ResourceSnapshot(FrozenModel):
-    """A normalized, cached observation of visible resources."""
+    """A normalized, cached observation of visible resources.
+
+    ``container_id`` is set only when the Linux cgroup path names a recognized
+    container runtime ID; otherwise it is ``None``. ``cgroup_path`` is the
+    process's cgroup path as reported by ``/proc/self/cgroup`` (relative to its
+    cgroup namespace) and is not itself a container identity.
+    """
 
     id: str
     timestamp: datetime
@@ -271,6 +277,7 @@ class ResourceSnapshot(FrozenModel):
     host_id: str | None
     process_id: int | None
     container_id: str | None
+    cgroup_path: str | None
     cpu: CpuMetrics
     memory: MemoryMetrics
     disk: DiskMetrics

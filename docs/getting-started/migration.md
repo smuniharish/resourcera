@@ -7,8 +7,8 @@ work functions.
 
 ## Manager and requirements
 
-Move constructor options into `ResourceConfig` and construct a
-`WorkloadRequirements` for capacity queries:
+Move constructor options into `ResourceConfig` (or omit it to use the defaults)
+and construct a `WorkloadRequirements` for workload-sized capacity queries:
 
 ```python
 from resourcera import ResourceConfig, ResourceManager, Scope, WorkloadRequirements
@@ -21,7 +21,10 @@ requirements = WorkloadRequirements(cpu=2.0, memory="2GB")
 For example, replace `ResourceManager(scope="machine")` with the configuration
 above and replace `manager.capacity({"memory": "2GB"})` with
 `manager.capacity(requirements)`. Await the capacity call while the manager is
-running. A custom inventory store also moves to `ResourceConfig(inventory_store=...)`.
+running. `manager.capacity()` without requirements remains available for general
+headroom and never reports a `max_concurrency`; see
+[Workloads and capacity](../guide/capacity.md). A custom inventory store also
+moves to `ResourceConfig(inventory_store=...)`.
 
 ## Admission and reservations
 

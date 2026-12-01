@@ -22,13 +22,15 @@ class ResourceConfig(_InputModel):
     scope: Scope = Scope.MACHINE
     sampling: Literal["hybrid"] = "hybrid"
     overhead_policy: Literal["strict"] = "strict"
-    cpu_memory_interval_seconds: float = Field(default=2.0, gt=0, strict=True)
-    disk_network_interval_seconds: float = Field(default=10.0, gt=0, strict=True)
+    # Minimums keep sampling deltas above OS timer/tick resolution (about 10-16 ms)
+    # and the 60 overhead buckets at least 1/60 s wide; see configuration docs.
+    cpu_memory_interval_seconds: float = Field(default=2.0, ge=0.05, strict=True)
+    disk_network_interval_seconds: float = Field(default=10.0, ge=0.05, strict=True)
     sample_process_connections: bool = Field(default=False, strict=True)
-    inventory_interval_seconds: float = Field(default=300.0, gt=0, strict=True)
+    inventory_interval_seconds: float = Field(default=300.0, ge=1, strict=True)
     provider_timeout_seconds: float = Field(default=5.0, gt=0, strict=True)
     cpu_budget_fraction: float = Field(default=0.01, gt=0, le=1, strict=True)
-    cpu_budget_window_seconds: float = Field(default=60.0, gt=0, strict=True)
+    cpu_budget_window_seconds: float = Field(default=60.0, ge=1, strict=True)
     managed_state_budget_bytes: int = Field(default=16 * 1024 * 1024, gt=0, strict=True)
     safety_margin: float = Field(default=0.1, ge=0, lt=1, strict=True)
     disk_read_capacity_bytes_per_second: float | None = Field(default=None, gt=0, strict=True)
@@ -44,7 +46,7 @@ class ResourceConfig(_InputModel):
         default=2.0, ge=0.05, le=3600, strict=True
     )
     concurrency_wait_timeout_seconds: float | None = Field(default=None, gt=0, strict=True)
-    concurrency_adjustment_interval_seconds: float = Field(default=2.0, gt=0, strict=True)
+    concurrency_adjustment_interval_seconds: float = Field(default=2.0, ge=0.01, strict=True)
     concurrency_increase_step: int = Field(default=1, ge=1, strict=True)
     concurrency_history_size: int = Field(default=32, ge=1, le=1024, strict=True)
     lease_duration_seconds: float = Field(default=30.0, ge=0.3, strict=True)

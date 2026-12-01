@@ -79,6 +79,33 @@ def test_config_rejects_unbounded_or_unknown_values() -> None:
         ResourceConfig.model_validate({"undeclared_setting": True})
 
 
+INTERVAL_MINIMUMS = {
+    "cpu_memory_interval_seconds": 0.05,
+    "disk_network_interval_seconds": 0.05,
+    "inventory_interval_seconds": 1.0,
+    "cpu_budget_window_seconds": 1.0,
+    "concurrency_adjustment_interval_seconds": 0.01,
+}
+
+
+@pytest.mark.parametrize("field", INTERVAL_MINIMUMS)
+@pytest.mark.parametrize(
+    "value",
+    [0.0, -1.0, float("nan"), float("inf"), float("-inf"), 5e-324, 1e-12],
+)
+def test_sampling_and_window_settings_reject_invalid_values(field: str, value: float) -> None:
+    with pytest.raises(ValidationError, match=field):
+        ResourceConfig.model_validate({field: value})
+
+
+@pytest.mark.parametrize(("field", "minimum"), INTERVAL_MINIMUMS.items())
+def test_sampling_and_window_minimums_are_inclusive(field: str, minimum: float) -> None:
+    with pytest.raises(ValidationError, match="greater than or equal"):
+        ResourceConfig.model_validate({field: minimum * 0.999})
+    assert getattr(ResourceConfig.model_validate({field: minimum}), field) == minimum
+    assert getattr(ResourceConfig.model_validate({field: 1e9}), field) == 1e9
+
+
 def test_remote_overload_rejects_coerced_status_codes() -> None:
     for value in (429.0, True, "429"):
         with pytest.raises(ValidationError):
