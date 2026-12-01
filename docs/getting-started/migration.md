@@ -1,7 +1,7 @@
 # Migrating to the single-object API
 
-The 0.4 API changes are breaking. Calls from earlier releases and earlier 0.4
-checkouts must be updated; legacy signatures and mapping inputs are not retained.
+The 0.5 API changes are breaking. Calls written for 0.4 and earlier releases
+must be updated; legacy signatures and mapping inputs are not retained.
 The operation snippets below assume an already-started manager and application
 work functions.
 
