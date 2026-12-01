@@ -2,13 +2,21 @@
 
 import anyio
 
-from resourcera import AdmissionRejectedError, ReservationError, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    ReservationError,
+    ReservationRequest,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def main() -> None:
     async with ResourceManager() as resources:
         try:
-            lease = await resources.reserve({"memory": "32MiB"})
+            lease = await resources.reserve(
+                ReservationRequest(requirements=WorkloadRequirements(memory="32MiB"))
+            )
         except AdmissionRejectedError as error:
             print("Reservation rejected:", error.decision.reason)
             return

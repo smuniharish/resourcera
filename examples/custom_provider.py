@@ -93,16 +93,19 @@ async def main() -> None:
     async with ResourceManager(config) as resources:
         snapshot = await resources.snapshot()
         for provider in snapshot.providers:
-            if provider.name == "Linux accelerator class example":
+            if provider.name in (
+                "Linux accelerator class example",
+                "examples.custom_provider:discover",
+            ):
                 print("Provider:", provider.name, [state.value for state in provider.statuses])
                 print("Limitations:", provider.limitations)
+                print("Detail:", provider.detail)
+                break
+        else:
+            print("The custom provider status is unavailable in this snapshot.")
         for device in snapshot.accelerators:
             if device.source == "linux-sysfs-accel":
                 print("Detected:", device.id)
-        if not any(
-            provider.name == "Linux accelerator class example" for provider in snapshot.providers
-        ):
-            print("The custom provider was unavailable or suspended; inspect provider statuses.")
 
 
 if __name__ == "__main__":

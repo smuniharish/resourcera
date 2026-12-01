@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-import re
 import threading
 import time
+from _thread import LockType
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -28,16 +28,62 @@ from resourcera.models import (
 )
 
 _LOG = logging.getLogger(__name__)
-_LEASE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 
 
 @dataclass(slots=True)
 class _Owned:
     lease: ResourceLease
     auto_renew: bool
-    deliveries: dict[str, threading.Event]
+    delivery_lock: LockType = field(default_factory=threading.Lock)
+    pending_deliveries: int = 0
     delivered: bool = False
+    active: bool = True
     on_loss: Callable[[], None] | None = None
+
+
+class _Delivery:
+    """Track one attempt without retaining a collection of attempts on its lease."""
+
+    def __init__(self) -> None:
+        self._owned: _Owned | None = None
+        self._pending = False
+
+    def register(self, owned: _Owned) -> None:
+        with owned.delivery_lock:
+            if self._owned is not None or not owned.active:
+                raise RuntimeError("reservation delivery cannot be registered")
+            self._owned = owned
+            self._pending = True
+            owned.pending_deliveries += 1
+
+    def deliver(self) -> bool:
+        owned = self._owned
+        if owned is None:
+            raise RuntimeError("reservation delivery was not registered")
+        with owned.delivery_lock:
+            if (
+                not self._pending
+                or not owned.active
+                or owned.lease.expires_monotonic <= time.monotonic()
+            ):
+                return False
+            self._pending = False
+            owned.pending_deliveries -= 1
+            owned.delivered = True
+            return True
+
+    def cancel(self, owned: _Owned) -> bool:
+        if self._owned is not owned:
+            return False
+        with owned.delivery_lock:
+            if not self._pending:
+                return False
+            self._pending = False
+            owned.pending_deliveries -= 1
+            if not owned.active or owned.delivered or owned.pending_deliveries:
+                return False
+            owned.active = False
+            return True
 
 
 _HEAD_POLL_SECONDS = 0.25
@@ -136,9 +182,12 @@ class AdmissionCoordinator:
         previous.set()
 
     def _remember_loss(self, lease_id: str, reason: str) -> None:
-        owned = self._owned.pop(lease_id, None)
+        owned = self._owned.get(lease_id)
         if owned is None:
             return
+        with owned.delivery_lock:
+            owned.active = False
+        self._owned.pop(lease_id)
         self._limiter.release_on_behalf_of(lease_id)
         self._lost[lease_id] = reason
         while len(self._lost) > max(128, self.config.max_concurrency * 2):
@@ -334,8 +383,7 @@ class AdmissionCoordinator:
         requirements: WorkloadRequirements,
         lease_id: str,
         auto_renew: bool,
-        attempt_id: str,
-        delivery: threading.Event,
+        delivery: _Delivery,
     ) -> tuple[AdmissionDecision, ResourceLease | None]:
         if self._closing:
             raise ManagerStateError("the resource manager is closing")
@@ -346,13 +394,13 @@ class AdmissionCoordinator:
             if owned.lease.expires_monotonic <= time.monotonic():
                 self._remember_loss(lease_id, "lease expired")
                 raise ReservationError(f"reservation {lease_id} expired")
+            if not owned.active:
+                raise ReservationError(
+                    "reservation is awaiting expiration after failed compensation"
+                )
             if owned.lease.requirements != requirements or owned.auto_renew != auto_renew:
                 raise ReservationError("lease ID is already in use with different requirements")
-            for other, event in tuple(owned.deliveries.items()):
-                if event.is_set():
-                    owned.delivered = True
-                    del owned.deliveries[other]
-            owned.deliveries[attempt_id] = delivery
+            delivery.register(owned)
             return owned.lease.decision, owned.lease
         if not self._allow_admission():
             return (
@@ -381,7 +429,9 @@ class AdmissionCoordinator:
             if lease is None:
                 self._limiter.release_on_behalf_of(lease_id)
                 return decision, None
-            self._owned[lease_id] = _Owned(lease, auto_renew, {attempt_id: delivery})
+            owned = _Owned(lease, auto_renew)
+            delivery.register(owned)
+            self._owned[lease_id] = owned
             extra = decision.capacity.max_concurrency or 0
             before = self._limiter.borrowed_tokens - 1
             self._limiter.total_tokens = max(1, min(self.config.max_concurrency, before + extra))
@@ -399,15 +449,10 @@ class AdmissionCoordinator:
         wait: bool,
         wait_timeout_seconds: float | None,
         auto_renew: bool,
-        attempt_id: str,
-        delivery: threading.Event,
+        delivery: _Delivery,
     ) -> ResourceLease:
         """Acquire atomically, optionally waiting in a bounded local priority queue."""
         lease_id = str(uuid4()) if lease_id is None else lease_id
-        if not _LEASE_ID.fullmatch(lease_id):
-            raise ValueError("lease_id must contain 1-128 ASCII letters, digits, '.', '_' or '-'")
-        if wait_timeout_seconds is not None and not 0 < wait_timeout_seconds < float("inf"):
-            raise ValueError("admission timeout must be finite and positive")
         deadline = None if wait_timeout_seconds is None else time.monotonic() + wait_timeout_seconds
         waiter: _Waiter | None = None
         lease: ResourceLease | None = None
@@ -457,7 +502,7 @@ class AdmissionCoordinator:
                         )
                     elif waiter is None or is_head:
                         decision, lease = await self._attempt(
-                            requirements, lease_id, auto_renew, attempt_id, delivery
+                            requirements, lease_id, auto_renew, delivery
                         )
                         if lease is not None:
                             if (
@@ -518,7 +563,7 @@ class AdmissionCoordinator:
             if lease is not None:
                 with anyio.CancelScope(shield=True):
                     try:
-                        await self.compensate(lease.id, attempt_id)
+                        await self.compensate(lease.id, delivery)
                     except ReservationError:
                         _LOG.exception("Could not compensate a cancelled reservation")
             if waiter is not None:
@@ -527,25 +572,23 @@ class AdmissionCoordinator:
                         self._leave(waiter, outcome)
             raise
 
-    async def compensate(self, lease_id: str, attempt_id: str) -> None:
+    async def compensate(self, lease_id: str, delivery: _Delivery) -> None:
         """Release only a lease created by this cancelled acquisition attempt."""
         async with self._lock:
             owned = self._owned.get(lease_id)
             if owned is None:
                 return
-            delivery = owned.deliveries.pop(attempt_id, None)
-            if delivery is None:
+            if not delivery.cancel(owned):
                 return
-            if delivery.is_set():
-                owned.delivered = True
-            for other, event in tuple(owned.deliveries.items()):
-                if event.is_set():
-                    owned.delivered = True
-                    del owned.deliveries[other]
-            if owned.delivered or owned.deliveries:
-                return
-            with anyio.CancelScope(shield=True):
-                released = await self._call(lambda: self._store.release(self._owner, (lease_id,)))
+            try:
+                with anyio.CancelScope(shield=True):
+                    released = await self._call(
+                        lambda: self._store.release(self._owner, (lease_id,))
+                    )
+            except BaseException:
+                with owned.delivery_lock:
+                    owned.auto_renew = False
+                raise
             if lease_id not in released:
                 self._remember_loss(lease_id, "lease disappeared during cancellation compensation")
                 return
@@ -557,9 +600,10 @@ class AdmissionCoordinator:
         """Register cancellation of an admitted workload if its lease is lost."""
         async with self._lock:
             owned = self._owned.get(lease_id)
-            if owned is None or owned.lease.expires_monotonic <= time.monotonic():
-                if owned is not None:
-                    self._remember_loss(lease_id, "lease expired")
+            if owned is not None and owned.lease.expires_monotonic <= time.monotonic():
+                self._remember_loss(lease_id, "lease expired")
+                owned = None
+            if owned is None or not owned.active:
                 raise ReservationError(f"reservation {lease_id} is no longer active")
             if owned.on_loss is not None:
                 raise ReservationError("a lease cannot be used by multiple admission contexts")
@@ -574,6 +618,10 @@ class AdmissionCoordinator:
                 owned = None
             if owned is None:
                 raise ReservationError(self._lost.get(lease_id, "reservation is not active"))
+            if not owned.active:
+                raise ReservationError(
+                    "reservation is awaiting expiration after failed compensation"
+                )
             return owned.lease
 
     async def renew(self, lease_id: str) -> ResourceLease:
@@ -582,13 +630,18 @@ class AdmissionCoordinator:
             owned = self._owned.get(lease_id)
             if owned is None:
                 raise ReservationError(self._lost.get(lease_id, "reservation is not active"))
+            if not owned.active:
+                raise ReservationError(
+                    "reservation is awaiting expiration after failed compensation"
+                )
             with anyio.CancelScope(shield=True):
                 renewed = await self._call(lambda: self._store.renew(self._owner, (lease_id,)))
             lease = renewed.get(lease_id)
             if lease is None:
                 self._remember_loss(lease_id, "lease expired or disappeared before renewal")
                 raise ReservationError(f"reservation {lease_id} was lost before renewal")
-            owned.lease = lease
+            with owned.delivery_lock:
+                owned.lease = lease
             return lease
 
     async def release(self, lease_id: str) -> None:
@@ -597,8 +650,21 @@ class AdmissionCoordinator:
             if lease_id in self._lost:
                 raise ReservationError(f"reservation {lease_id} was lost: {self._lost[lease_id]}")
             owned = self._owned.get(lease_id)
-            with anyio.CancelScope(shield=True):
-                released = await self._call(lambda: self._store.release(self._owner, (lease_id,)))
+            was_active = False
+            if owned is not None:
+                with owned.delivery_lock:
+                    was_active = owned.active
+                    owned.active = False
+            try:
+                with anyio.CancelScope(shield=True):
+                    released = await self._call(
+                        lambda: self._store.release(self._owner, (lease_id,))
+                    )
+            except BaseException:
+                if owned is not None:
+                    with owned.delivery_lock:
+                        owned.active = was_active
+                raise
             if owned is not None and lease_id not in released:
                 self._remember_loss(lease_id, "lease expired or disappeared before release")
                 raise ReservationError(f"reservation {lease_id} was lost before release")
@@ -639,7 +705,9 @@ class AdmissionCoordinator:
                     if lease is None:
                         self._remember_loss(lease_id, "lease disappeared before renewal")
                     elif lease_id in self._owned:
-                        self._owned[lease_id].lease = lease
+                        owned = self._owned[lease_id]
+                        with owned.delivery_lock:
+                            owned.lease = lease
 
     async def close(self) -> None:
         """Stop admission, notify active contexts, and release owned leases."""

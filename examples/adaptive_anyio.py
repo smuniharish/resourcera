@@ -2,17 +2,25 @@
 
 import anyio
 
-from resourcera import AdmissionRejectedError, ResourceManager
+from resourcera import (
+    AdaptiveConcurrencyRequest,
+    AdmissionRejectedError,
+    ResourceConfig,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def main() -> None:
     async with (
-        ResourceManager(scope="machine") as manager,
+        ResourceManager(ResourceConfig(scope="machine")) as manager,
         manager.adaptive_concurrency(
-            {"cpu": 0.1, "memory": "16MiB"},
-            max_concurrency=8,
-            max_waiters=32,
-            wait_timeout_seconds=5,
+            AdaptiveConcurrencyRequest(
+                requirements=WorkloadRequirements(cpu=0.1, memory="16MiB"),
+                max_concurrency=8,
+                max_waiters=32,
+                permit_timeout_seconds=5,
+            )
         ) as controller,
     ):
         print("Initial limit:", controller.current_limit)
@@ -22,7 +30,7 @@ async def main() -> None:
             nonlocal completed
             try:
                 async with controller.slot():
-                    await anyio.sleep(0.01)
+                    await anyio.lowlevel.checkpoint()
                     completed += 1
             except AdmissionRejectedError as error:
                 print("Item rejected:", number, error.decision.reason)

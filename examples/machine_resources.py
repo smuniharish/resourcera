@@ -2,11 +2,11 @@
 
 import anyio
 
-from resourcera import ResourceManager
+from resourcera import ResourceConfig, ResourceManager
 
 
 async def main() -> None:
-    async with ResourceManager(scope="machine") as resources:
+    async with ResourceManager(ResourceConfig(scope="machine")) as resources:
         snapshot = await resources.snapshot()
         print("Host:", snapshot.host_id)
         print("Logical CPUs:", snapshot.cpu.logical_cores.value)

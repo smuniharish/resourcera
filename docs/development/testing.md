@@ -32,6 +32,16 @@ Coverage includes normally exiting Python subprocesses, including inventory and
 provider workers; terminated children may not write coverage data. Hardware-dependent
 platforms still require real-device validation.
 
+Real NVIDIA hardware was validated with the `nvidia` extra on Windows and Python
+3.12, using an NVIDIA RTX PRO 3000 Blackwell Generation Laptop GPU with driver
+596.86 and 12,227 MiB. The NVML model, UUID, driver, and total memory matched
+`nvidia-smi -L` and `nvidia-smi`. The parent process did not import `pynvml`.
+Capacity and admission for a 256 MiB single-GPU request succeeded. Reservations
+returned the NVML PCI identity and UUID. A second exclusive whole-GPU reservation
+was rejected. A request for more memory than the device has produced no allocatable
+capacity. AMD, Intel, Apple, TPU, NPU, and Linux NVIDIA hardware have not been
+validated on real devices.
+
 Run the latency regression checks with:
 
 ```shell

@@ -5,19 +5,25 @@ and resource capacity. Create one controller for each endpoint and report actual
 outcomes; without feedback, its explicitly configured initial limit remains fixed.
 
 ```python
+import time
+
+from resourcera import RemoteConcurrencyConfig, RemoteOverloadFeedback, RemoteSuccessFeedback
+
 async with manager.remote_concurrency(
-    "gateway-primary", initial_concurrency=3, max_concurrency=32
+    RemoteConcurrencyConfig(key="gateway-primary", initial_concurrency=3, max_concurrency=32)
 ) as remote:
     async with remote.slot():
         started = time.monotonic()
         response = await send_request()
         if response.status_code in (429, 503):
             remote.report_overload(
-                status_code=response.status_code,
-                retry_after=response.headers.get("Retry-After"),
+                RemoteOverloadFeedback(
+                    status_code=response.status_code,
+                    retry_after=response.headers.get("Retry-After"),
+                )
             )
         elif response.is_success:
-            remote.report_success(latency_seconds=time.monotonic() - started)
+            remote.report_success(RemoteSuccessFeedback(latency_seconds=time.monotonic() - started))
         else:
             remote.report_failure(kind="application_error")
 ```
@@ -106,7 +112,9 @@ need no extra locking there. From a worker thread, marshal feedback onto the
 owning loop:
 
 ```python
-anyio.from_thread.run_sync(lambda: remote.report_success(latency_seconds=elapsed))
+anyio.from_thread.run_sync(
+    lambda: remote.report_success(RemoteSuccessFeedback(latency_seconds=elapsed))
+)
 ```
 
 After the controller or its
@@ -117,7 +125,7 @@ ownership check runs first, so a call from a foreign thread or loop raises
 `RuntimeError` even after closure. Requests that are already in flight finish
 normally and release their permits.
 
-`manager.remote_concurrency()` creates a new, independent controller on every
+`manager.remote_concurrency(config)` creates a new, independent controller on every
 call. Create one controller per endpoint, or per capacity domain such as a
 gateway or an API key, when the application starts, and reuse it for every
 request. A controller created per request would never observe more than one
@@ -135,8 +143,16 @@ Local admission protects this process's resources, and the remote controller
 protects the endpoint. They are independent and nest naturally:
 
 ```python
+from resourcera import AdmissionRequest, WorkloadRequirements
+
 async with (
-    manager.admission({"memory": "64MiB"}, wait=True, wait_timeout_seconds=2),
+    manager.admission(
+        AdmissionRequest(
+            requirements=WorkloadRequirements(memory="64MiB"),
+            wait=True,
+            wait_timeout_seconds=2,
+        )
+    ),
     remote.slot(),
 ):
     response = await send_request()

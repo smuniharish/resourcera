@@ -5,7 +5,13 @@ from pathlib import Path
 
 import anyio
 
-from resourcera import ResourceConfig, ResourceManager
+from resourcera import (
+    AdaptiveConcurrencyRequest,
+    AdmissionRejectedError,
+    ResourceConfig,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def process(path: Path) -> int:
@@ -21,39 +27,47 @@ async def main() -> None:
         disk_write_capacity_bytes_per_second=200_000_000,
         disk_network_interval_seconds=1,
     )
-    requirements = {
-        "disk_read_bytes_per_second": 50_000_000,
-        "disk_write_bytes_per_second": 20_000_000,
-        "profile": "disk-bound",
-    }
-    with tempfile.TemporaryDirectory() as directory:
-        paths = [Path(directory, f"input-{number}.txt") for number in range(6)]
+    requirements = WorkloadRequirements(
+        disk_read_bytes_per_second=50_000_000,
+        disk_write_bytes_per_second=20_000_000,
+        profile="disk-bound",
+    )
+    temporary = await anyio.to_thread.run_sync(tempfile.TemporaryDirectory)
+    try:
+        paths = [Path(temporary.name, f"input-{number}.txt") for number in range(6)]
         for path in paths:
-            path.write_text("resourcera\n" * 100)
+            await anyio.Path(path).write_text("resourcera\n" * 100, encoding="utf-8")
 
         async with (
             ResourceManager(config) as manager,
-            manager.adaptive_concurrency(requirements, max_concurrency=40) as controller,
+            manager.adaptive_concurrency(
+                AdaptiveConcurrencyRequest(
+                    requirements=requirements,
+                    max_concurrency=40,
+                    permit_timeout_seconds=5,
+                    admission_timeout_seconds=1,
+                )
+            ) as controller,
         ):
             # Throughput needs two samples; until then the controller stays at the minimum.
-            for _ in range(20):
-                if controller.state.confidence > 0:
-                    break
-                await anyio.sleep(0.5)
-                await controller.adjust()
             print("Disk-limited concurrency:", controller.current_limit)
             print("Limiting resource:", controller.state.limiting_resource)
             total = 0
 
             async def guarded(path: Path) -> None:
                 nonlocal total
-                async with controller.slot():
-                    total += await process(path)
+                try:
+                    async with controller.slot():
+                        total += await process(path)
+                except AdmissionRejectedError as error:
+                    print("File rejected:", path.name, error.decision.reason)
 
             async with anyio.create_task_group() as tasks:
                 for path in paths:
                     tasks.start_soon(guarded, path)
             print("Processed bytes:", total)
+    finally:
+        await anyio.to_thread.run_sync(temporary.cleanup)
 
 
 if __name__ == "__main__":

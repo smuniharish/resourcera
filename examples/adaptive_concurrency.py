@@ -2,7 +2,13 @@
 
 import anyio
 
-from resourcera import AdmissionRejectedError, ResourceConfig, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    AdmissionRequest,
+    ResourceConfig,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def main() -> None:
@@ -11,16 +17,21 @@ async def main() -> None:
 
         async def work(number: int) -> None:
             try:
-                async with resources.admission({"memory": "8MiB"}, wait=True) as decision:
+                async with resources.admission(
+                    AdmissionRequest(
+                        requirements=WorkloadRequirements(memory="8MiB"),
+                        wait=True,
+                    )
+                ) as decision:
                     print("Admitted item:", number, decision.lease_id)
-                    await anyio.sleep(0.05)
+                    await anyio.lowlevel.checkpoint()
             except AdmissionRejectedError as error:
                 print("Item rejected:", number, error.decision.reason)
 
         async with anyio.create_task_group() as tasks:
             for number in range(4):
                 tasks.start_soon(work, number)
-        result = await resources.capacity({"memory": "8MiB"})
+        result = await resources.capacity(WorkloadRequirements(memory="8MiB"))
         print("Current estimated concurrency:", result.max_concurrency)
 
 

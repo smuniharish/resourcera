@@ -1,4 +1,4 @@
-"""Read CPU utilization after warm-up. Requires: pip install resourcera."""
+"""Read cached CPU metrics, including unavailable warm-up values."""
 
 import anyio
 
@@ -8,7 +8,6 @@ from resourcera import ResourceConfig, ResourceManager
 async def main() -> None:
     config = ResourceConfig(cpu_memory_interval_seconds=0.25)
     async with ResourceManager(config) as resources:
-        await anyio.sleep(0.4)
         cpu = (await resources.snapshot()).cpu
         for label, reading in (
             ("Aggregate", cpu.utilization_percent),

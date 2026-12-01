@@ -1,16 +1,23 @@
 # Reservations and coordination
 
-`await manager.reserve(requirements)` returns a `ResourceLease`.
+`await manager.reserve(ReservationRequest(requirements=requirements))` returns a `ResourceLease`.
 `await manager.renew(lease)`, `await manager.reservation(lease)`, and
 `await manager.release(lease)` renew, inspect, and release it. Release is
 idempotent. Supplying the same `lease_id` and requirements while a lease is active
 returns the same lease; a conflicting owner or request is rejected.
+Explicit IDs contain 1-128 ASCII letters, digits, `.`, `_`, or `-`. Inspection,
+renewal, and release accept either a lease or a valid ID and reject invalid types
+or identifiers.
 
 Leases have an owner, ID, expiration, and optional automatic renewal. One bounded
 supervisor renews a manager's active leases. Set `auto_renew=False` only if the
 application will renew before expiry. Expired leases are not revived. The reported
 wall-clock expiration is informational; enforcement uses the system-wide monotonic
 clock and an OS boot identity.
+
+If cancellation prevents a lease from being delivered and its compensating release
+fails, the error is logged and that lease is not automatically renewed. Its claim
+remains until it expires or is explicitly released; attempts to use it fail.
 
 By default, claims are shared within the current Python interpreter. For cooperating
 processes on the **same machine and local filesystem**, set every participant's

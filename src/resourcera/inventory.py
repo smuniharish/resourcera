@@ -11,11 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from refresh_engine import (
     AsyncScheduler,
     DiscoveryResult,
+    InMemoryStateStore,
     OverlapPolicy,
     PlanAction,
     RefreshConfig,
     RefreshEngine,
+    RefreshEngineConfig,
     RefreshMode,
+    RefreshRequest,
     Resource,
     ResourceSnapshot,
     ResourceSource,
@@ -30,7 +33,7 @@ from resourcera.config import ResourceConfig
 from resourcera.exceptions import ProviderError
 
 if TYPE_CHECKING:
-    from refresh_engine import RefreshRequest, RefreshResult, StateStore
+    from refresh_engine import RefreshResult, StateStore
 
 
 class InventoryReport(BaseModel):
@@ -125,18 +128,20 @@ class InventoryRefresher:
         self._needs_full = False
         self._source = _InventorySource(probe or (lambda: probe_inventory(config)), config, on_cost)
         self._engine = RefreshEngine(
-            self._source,
-            self._apply,
-            store=store,
-            config=RefreshConfig(
-                max_concurrency=1,
-                overlap_policy=OverlapPolicy.COALESCE,
-                timeout=TimeoutConfig(
-                    discovery=config.provider_timeout_seconds + 1,
-                    snapshot=config.provider_timeout_seconds,
-                    operation=config.provider_timeout_seconds,
+            RefreshEngineConfig(
+                source=self._source,
+                operation=self._apply,
+                store=store if store is not None else InMemoryStateStore(),
+                config=RefreshConfig(
+                    max_concurrency=1,
+                    overlap_policy=OverlapPolicy.COALESCE,
+                    timeout=TimeoutConfig(
+                        discovery=config.provider_timeout_seconds + 1,
+                        snapshot=config.provider_timeout_seconds,
+                        operation=config.provider_timeout_seconds,
+                    ),
                 ),
-            ),
+            )
         )
         self._scheduler = AsyncScheduler(
             self._scheduled_refresh,
@@ -202,8 +207,10 @@ class InventoryRefresher:
         self._active += 1
         try:
             result = await self._engine.refresh(
-                mode=RefreshMode.FULL if self._needs_full else None,
-                trigger=TriggerSource.SCHEDULED if scheduled else TriggerSource.MANUAL,
+                RefreshRequest(
+                    mode=RefreshMode.FULL if self._needs_full else RefreshMode.INCREMENTAL,
+                    trigger=TriggerSource.SCHEDULED if scheduled else TriggerSource.MANUAL,
+                )
             )
             if self._source.complete and not result.errors:
                 self._needs_full = False

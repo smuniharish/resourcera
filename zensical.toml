@@ -15,6 +15,7 @@ nav = [
     { "Installation" = "getting-started/installation.md" },
     { "Quickstart" = "getting-started/quickstart.md" },
     { "Configuration" = "getting-started/configuration.md" },
+    { "Migration" = "getting-started/migration.md" },
   ] },
   { "User guide" = [
     "guide/index.md",
@@ -44,6 +45,7 @@ nav = [
   { "Development" = [
     { "Testing and benchmarks" = "development/testing.md" },
     { "Package-name verification" = "development/package-name-verification.md" },
+    { "Dependency licenses" = "development/dependency-licenses.md" },
     { "Release checklist" = "development/release.md" },
   ] },
 ]

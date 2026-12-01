@@ -1,7 +1,8 @@
 # Public API
 
 The top-level `resourcera` package lazily exposes the manager, configuration,
-models, provider contracts, and exceptions.
+models, provider contracts, and exceptions. `resourcera.__version__` reports the
+installed distribution version.
 
 ## Manager
 
@@ -11,13 +12,41 @@ models, provider contracts, and exceptions.
 
 ::: resourcera.config.ResourceConfig
 
+## Operation inputs
+
+::: resourcera.requests.AdmissionRequest
+
+::: resourcera.requests.ReservationRequest
+
+::: resourcera.requests.ConcurrencyRecommendationRequest
+
+::: resourcera.requests.AdaptiveConcurrencyRequest
+
+::: resourcera.requests.RemoteConcurrencyConfig
+
+::: resourcera.requests.RemoteSuccessFeedback
+
+::: resourcera.requests.RemoteOverloadFeedback
+
+::: resourcera.requests.SyncCall
+
 ## Requirements, snapshots, and decisions
 
 ::: resourcera.models.WorkloadRequirements
 
+::: resourcera.models.WorkloadProfile
+
+::: resourcera.models.Scope
+
 ::: resourcera.models.ResourceSnapshot
 
 ::: resourcera.models.Metric
+
+::: resourcera.models.MetricStatus
+
+::: resourcera.models.AcceleratorDevice
+
+::: resourcera.models.DeviceStatus
 
 ::: resourcera.models.CapacityResult
 
@@ -43,6 +72,8 @@ models, provider contracts, and exceptions.
 ## Remote concurrency
 
 ::: resourcera.remote.RemoteConcurrencyController
+
+::: resourcera.remote.RemoteSlot
 
 ::: resourcera.remote.RemoteConcurrencyState
 

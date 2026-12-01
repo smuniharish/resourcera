@@ -5,7 +5,14 @@ import anyio
 import psutil
 import pytest
 
-from resourcera import AdmissionRejectedError, DeviceReading, OverheadBudgetError, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    DeviceReading,
+    OverheadBudgetError,
+    ReservationRequest,
+    ResourceManager,
+    WorkloadRequirements,
+)
 from resourcera.accelerators import PlatformAccelerators, normalize_device
 from resourcera.config import ResourceConfig
 from resourcera.inventory import InventoryReport
@@ -14,14 +21,18 @@ from resourcera.models import DeviceStatus, MetricStatus
 from resourcera.overhead import ManagedSize, OverheadController, OverheadState, managed_size
 
 
+def _state(control: OverheadController) -> OverheadState:
+    return control.state
+
+
 def test_cpu_thresholds_and_recovery_hysteresis() -> None:
     control = OverheadController(
         ResourceConfig(cpu_budget_fraction=0.01, cpu_budget_window_seconds=100)
     )
     control.record_cpu(0.8, 10)
-    assert control.state is OverheadState.REDUCED
+    assert _state(control) is OverheadState.REDUCED
     control.record_cpu(0.2, 10)
-    assert control.state is OverheadState.SUSPENDED
+    assert _state(control) is OverheadState.SUSPENDED
     assert control.evaluate(111.7) is OverheadState.NORMAL
     assert control.cpu_seconds(111.7) == 0
 
@@ -29,17 +40,17 @@ def test_cpu_thresholds_and_recovery_hysteresis() -> None:
 def test_memory_thresholds_and_incomplete_estimates_fail_closed() -> None:
     control = OverheadController(ResourceConfig(managed_state_budget_bytes=1000))
     control.set_managed_size(ManagedSize(800, True), 0)
-    assert control.state is OverheadState.REDUCED
+    assert _state(control) is OverheadState.REDUCED
     control.set_managed_size(ManagedSize(1000, True), 1)
-    assert control.state is OverheadState.SUSPENDED
+    assert _state(control) is OverheadState.SUSPENDED
     control.set_managed_size(ManagedSize(700, True), 2)
-    assert control.state is OverheadState.SUSPENDED
+    assert _state(control) is OverheadState.SUSPENDED
     control.set_managed_size(ManagedSize(699, True), 3)
-    assert control.state is OverheadState.REDUCED
+    assert _state(control) is OverheadState.REDUCED
     control.set_managed_size(ManagedSize(599, True), 4)
-    assert control.state is OverheadState.NORMAL
+    assert _state(control) is OverheadState.NORMAL
     control.set_managed_size(ManagedSize(1, False), 5)
-    assert control.state is OverheadState.SUSPENDED
+    assert _state(control) is OverheadState.SUSPENDED
 
 
 def test_managed_size_avoids_cycles_and_has_a_bounded_traversal() -> None:
@@ -64,10 +75,10 @@ def test_bootstrap_allowance_is_bounded_and_still_reported() -> None:
     control.record_cpu(1.2, 1, bootstrap=True)
     assert control.bootstrap_seconds(1) == 1
     assert control.cpu_seconds(1) == 1.2
-    assert control.state is OverheadState.NORMAL
+    assert _state(control) is OverheadState.NORMAL
     control.record_cpu(0.8, 2, bootstrap=True)
     assert control.bootstrap_seconds(2) == 1
-    assert control.state is OverheadState.SUSPENDED
+    assert _state(control) is OverheadState.SUSPENDED
 
 
 @pytest.fixture(params=["asyncio", "trio"])
@@ -182,7 +193,11 @@ async def test_suspended_policy_stales_accelerators_and_rejects_new_work() -> No
         assert snapshot.accelerators[0].memory_total_bytes.status is MetricStatus.STALE
         assert DeviceStatus.PARTIAL_TELEMETRY in snapshot.accelerators[0].statuses
         with pytest.raises(AdmissionRejectedError, match="self-overhead"):
-            await manager.reserve({"memory": "1MB"})
+            await manager.reserve(
+                ReservationRequest(
+                    requirements=WorkloadRequirements.model_validate({"memory": "1MB"})
+                )
+            )
 
 
 @pytest.mark.anyio

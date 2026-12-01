@@ -6,7 +6,8 @@ import logging
 import time
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Executor, Future
+from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import TYPE_CHECKING
@@ -31,6 +32,7 @@ from resourcera.models import (
     WorkloadRequirements,
 )
 from resourcera.remote import _LoopOwner
+from resourcera.requests import AdaptiveConcurrencyRequest, AdmissionRequest, SyncCall, _Unset
 
 if TYPE_CHECKING:
     from resourcera.manager import ResourceManager, _AdmissionContext
@@ -196,29 +198,35 @@ class ConcurrencyController:
     so controllers for different workloads share the manager's reservation accounting.
     """
 
-    def __init__(
-        self,
-        manager: ResourceManager,
-        requirements: WorkloadRequirements,
-        *,
-        minimum: int,
-        maximum: int,
-        max_waiters: int,
-        wait_timeout_seconds: float | None,
-        admission_wait_timeout_seconds: float | None,
-    ) -> None:
+    def __init__(self, manager: ResourceManager, request: AdaptiveConcurrencyRequest) -> None:
+        if not isinstance(request, AdaptiveConcurrencyRequest):
+            raise TypeError("request must be an AdaptiveConcurrencyRequest")
         config = manager.config
-        self.requirements = requirements
+        maximum = (
+            config.max_concurrency if request.max_concurrency is None else request.max_concurrency
+        )
+        validate_bounds(request.min_concurrency, maximum)
+        self._requirements = request.requirements
         self._manager = manager
-        self._minimum = minimum
+        self._minimum = request.min_concurrency
         self._maximum = maximum
-        self._max_waiters = max_waiters
-        self._wait_timeout = wait_timeout_seconds
-        self._admission_wait_timeout = admission_wait_timeout_seconds
+        self._max_waiters = (
+            config.max_waiters if request.max_waiters is None else request.max_waiters
+        )
+        self._wait_timeout = (
+            config.concurrency_wait_timeout_seconds
+            if request.permit_timeout_seconds is _Unset.TOKEN
+            else request.permit_timeout_seconds
+        )
+        self._admission_wait_timeout = (
+            config.admission_wait_timeout_seconds
+            if request.admission_timeout_seconds is _Unset.TOKEN
+            else request.admission_timeout_seconds
+        )
         self._interval = config.concurrency_adjustment_interval_seconds
         self._step = config.concurrency_increase_step
         self._history: deque[ConcurrencyAdjustment] = deque(maxlen=config.concurrency_history_size)
-        self._limiter = anyio.CapacityLimiter(minimum)
+        self._limiter = anyio.CapacityLimiter(request.min_concurrency)
         self._adjusting = anyio.Lock()
         self._waiting: dict[anyio.CancelScope, float] = {}
         self._admission_waiting: dict[anyio.CancelScope, float] = {}
@@ -239,6 +247,49 @@ class ConcurrencyController:
         self._calibrated = False
         self._closed = False
         self._owner = _LoopOwner()
+        self._group: anyio.abc.TaskGroup | None = None
+        self._entering = False
+        manager._register_controller(self)
+
+    async def __aenter__(self) -> ConcurrencyController:
+        self._owner.check()
+        if self._group is not None or self._entering:
+            raise ManagerStateError("an adaptive concurrency context cannot be reused")
+        self._entering = True
+        try:
+            await self.adjust()
+            if self._closed:
+                raise ManagerStateError("the concurrency controller is closed")
+            group = anyio.create_task_group()
+            await group.__aenter__()
+            self._group = group
+            group.start_soon(self._run)
+            return self
+        finally:
+            self._entering = False
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool:
+        if self._group is None:
+            raise ManagerStateError("the adaptive concurrency context was not entered")
+        self._owner.check()
+        self._close()
+        self._group.cancel_scope.cancel()
+        try:
+            return await self._group.__aexit__(exc_type, exc, traceback)
+        except BaseExceptionGroup as group:
+            if exc is not None and len(group.exceptions) == 1 and group.exceptions[0] is exc:
+                return False
+            raise
+
+    @property
+    def requirements(self) -> WorkloadRequirements:
+        """The immutable workload requirements owned by this controller."""
+        return self._requirements
 
     @property
     def current_limit(self) -> int:
@@ -248,7 +299,7 @@ class ConcurrencyController:
 
     @property
     def state(self) -> ConcurrencyState:
-        """Return an immutable view of the controller; no measurement is performed.
+        """Return a detached view of the controller; no measurement is performed.
 
         Read it from the owning event loop; once the controller is bound, other loops and
         threads (and any caller after that loop ends) raise ``RuntimeError``.
@@ -284,7 +335,9 @@ class ConcurrencyController:
             last_adjusted_at=self._last_adjusted_at,
             limiting_resource=None if recommendation is None else recommendation.limiting_resource,
             adjustment_reason=self._reason,
-            capacity=None if recommendation is None else recommendation.capacity,
+            capacity=(
+                None if recommendation is None else recommendation.capacity.model_copy(deep=True)
+            ),
             confidence=0.0 if recommendation is None else recommendation.confidence,
             snapshot_age_seconds=(
                 None if recommendation is None else recommendation.snapshot_age_seconds
@@ -448,7 +501,7 @@ class ConcurrencyController:
             AdmissionDecision(
                 accepted=False,
                 requirements=self.requirements,
-                capacity=self._recommendation.capacity,
+                capacity=self._recommendation.capacity.model_copy(deep=True),
                 policy=_POLICY,
                 reason=reason,
             ),
@@ -495,18 +548,17 @@ class ConcurrencyController:
         """Return a single-use context that holds one permit and one logical lease."""
         return ConcurrencySlot(self)
 
-    async def run_sync[T](
-        self, executor: Executor, function: Callable[..., T], /, *args: object
-    ) -> T:
+    async def run_sync[T](self, call: SyncCall[T]) -> T:
         """Submit blocking work to an application-owned executor inside a slot.
 
-        The slot is released only after the submitted callable has finished. If the caller is
-        cancelled while the callable is running, cancellation is delivered after it completes.
-        The executor is never shut down by this method.
+        Submission and future cancellation run off the event loop. The slot is released only
+        after the future finishes or is cancelled. If the callable is already running,
+        cancellation is delivered after it completes. The caller owns the executor.
         """
+        if not isinstance(call, SyncCall):
+            raise TypeError("call must be a SyncCall")
         async with self.slot():
-            future = executor.submit(function, *args)
-            return await _completion(future)
+            return await _execute(call)
 
     def _close(self) -> None:
         # See RemoteConcurrencyController._close: atomic flag, owner-loop cancellation.
@@ -530,6 +582,67 @@ class ConcurrencyController:
                 _LOG.exception("Concurrency adjustment failed; the limit is unchanged")
 
 
+async def _execute[T](call: SyncCall[T]) -> T:
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    done = anyio.Event()
+    future: Future[T] | None = None
+    error: BaseException | None = None
+    interrupted: BaseException | None = None
+    worker_scope: anyio.CancelScope | None = None
+
+    def submit() -> Future[T]:
+        return call.executor.submit(call.function, *call.args)
+
+    async def execute() -> None:
+        nonlocal future, error, worker_scope
+        with anyio.CancelScope() as worker_scope:
+            try:
+                if interrupted is None:
+                    submitted = await anyio.to_thread.run_sync(submit)
+                    future = submitted
+                    if interrupted is not None:
+                        await _cancel_future(submitted)
+                    with anyio.CancelScope(shield=True):
+                        await _completion(submitted)
+            except BaseException as exc:
+                error = exc
+            finally:
+                done.set()
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(execute)
+        try:
+            await done.wait()
+        except BaseException as exc:
+            interrupted = exc
+            if future is not None:
+                tasks.start_soon(_cancel_future, future)
+            if worker_scope is not None:
+                worker_scope.cancel()
+            with anyio.CancelScope(shield=True):
+                await done.wait()
+            if error is not None and not isinstance(
+                error, (FutureCancelledError, anyio.get_cancelled_exc_class())
+            ):
+                _LOG.error("Executor work failed while its caller was interrupted", exc_info=error)
+
+    if interrupted is not None:
+        raise interrupted
+    if error is not None:
+        raise error
+    if future is None:
+        raise RuntimeError("executor submission did not produce a future")
+    return future.result()
+
+
+async def _cancel_future[T](future: Future[T]) -> None:
+    with anyio.CancelScope(shield=True):
+        try:
+            await anyio.to_thread.run_sync(future.cancel)
+        except Exception:
+            _LOG.exception("Could not cancel an executor future")
+
+
 async def _completion[T](future: Future[T]) -> T:
     from resourcera.remote import _schedule_in_loop
 
@@ -546,8 +659,8 @@ async def _completion[T](future: Future[T]) -> T:
     try:
         await done.wait()
     except BaseException:
-        future.cancel()
         with anyio.CancelScope(shield=True):
+            await _cancel_future(future)
             await done.wait()
         raise
     return future.result()
@@ -570,9 +683,11 @@ class ConcurrencySlot:
         self._token = token
         try:
             admission = controller._manager.admission(
-                controller.requirements,
-                wait=True,
-                wait_timeout_seconds=controller._admission_wait_timeout,
+                AdmissionRequest(
+                    requirements=controller.requirements,
+                    wait=True,
+                    wait_timeout_seconds=controller._admission_wait_timeout,
+                )
             )
             admission._wait_scopes = controller._admission_waiting
             decision = await admission.__aenter__()
@@ -609,39 +724,3 @@ class ConcurrencySlot:
         if suppressed and exc is not None:
             # Lease loss cancelled the body; surface it instead of silently ending the block.
             raise ReservationError("the slot's lease was lost while its work ran") from exc
-
-
-class AdaptiveConcurrency:
-    """Async context that owns one controller and its bounded adjustment task."""
-
-    def __init__(self, controller: ConcurrencyController) -> None:
-        self._controller = controller
-        self._group: anyio.abc.TaskGroup | None = None
-
-    async def __aenter__(self) -> ConcurrencyController:
-        if self._group is not None:
-            raise ManagerStateError("an adaptive concurrency context cannot be reused")
-        await self._controller.adjust()
-        group = anyio.create_task_group()
-        await group.__aenter__()
-        self._group = group
-        group.start_soon(self._controller._run)
-        return self._controller
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> bool:
-        if self._group is None:
-            raise ManagerStateError("the adaptive concurrency context was not entered")
-        self._controller._owner.check()
-        self._controller._close()
-        self._group.cancel_scope.cancel()
-        try:
-            return await self._group.__aexit__(exc_type, exc, traceback)
-        except BaseExceptionGroup as group:
-            if exc is not None and len(group.exceptions) == 1 and group.exceptions[0] is exc:
-                return False
-            raise

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -61,9 +62,21 @@ class LimitState(StrEnum):
 
 
 class FrozenModel(BaseModel):
-    """Base for immutable public records."""
+    """Base for public records with immutable attributes."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+
+class _InputModel(FrozenModel):
+    """Keep copied user inputs subject to the same validation as new inputs."""
+
+    def model_copy(self, *, update: Mapping[str, object] | None = None, deep: bool = False) -> Self:
+        copied = super().model_copy(deep=deep)
+        if not update:
+            return copied
+        values = {name: getattr(copied, name) for name in copied.model_fields_set}
+        values.update(update)
+        return type(self).model_validate(values)
 
 
 class Metric[T](FrozenModel):
@@ -282,27 +295,38 @@ class WorkloadProfile(StrEnum):
     MIXED = "mixed"
 
 
-class WorkloadRequirements(FrozenModel):
+class WorkloadRequirements(_InputModel):
     """Per-workload resource requirements; accelerator memory is per device."""
 
-    cpu: float | None = Field(default=None, gt=0)
+    cpu: float | None = Field(default=None, gt=0, strict=True)
     memory: ByteSize | None = None
-    disk_read_bytes_per_second: float | None = Field(default=None, gt=0)
-    disk_write_bytes_per_second: float | None = Field(default=None, gt=0)
-    network_bytes_per_second: float | None = Field(default=None, gt=0)
+    disk_read_bytes_per_second: float | None = Field(default=None, gt=0, strict=True)
+    disk_write_bytes_per_second: float | None = Field(default=None, gt=0, strict=True)
+    network_bytes_per_second: float | None = Field(default=None, gt=0, strict=True)
     accelerator_type: str | None = None
     accelerator_memory: ByteSize | None = None
-    accelerator_count: int | None = Field(default=None, gt=0)
-    priority: int = 0
-    safety_margin: float | None = Field(default=None, ge=0, lt=1)
+    accelerator_count: int | None = Field(default=None, gt=0, strict=True)
+    priority: int = Field(default=0, strict=True)
+    safety_margin: float | None = Field(default=None, ge=0, lt=1, strict=True)
     profile: WorkloadProfile | str | None = None
 
-    @field_validator("accelerator_type", "profile")
+    @field_validator("memory", "accelerator_memory", mode="before")
     @classmethod
-    def validate_label(cls, value: str | None) -> str | None:
-        """Reject blank accelerator or custom-profile labels."""
-        if value is not None and not value.strip():
-            raise ValueError("labels must not be blank")
+    def validate_byte_count_type(cls, value: object) -> object:
+        """Accept integer byte counts or human-readable size strings."""
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, str))):
+            raise ValueError("byte counts must be integers or size strings")
+        return value
+
+    @field_validator("accelerator_type", "profile", mode="before")
+    @classmethod
+    def validate_label(cls, value: object) -> object:
+        """Require non-blank string labels."""
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError("labels must be strings")
+            if not value.strip():
+                raise ValueError("labels must not be blank")
         return value
 
     @model_validator(mode="after")

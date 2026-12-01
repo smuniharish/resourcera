@@ -6,7 +6,7 @@ import anyio
 import psutil
 import pytest
 
-from resourcera import ResourceConfig, ResourceManager
+from resourcera import AdmissionRequest, ResourceConfig, ResourceManager, WorkloadRequirements
 from resourcera.models import ResourceSnapshot
 
 
@@ -41,7 +41,11 @@ async def test_cached_snapshot_and_admission_latency(
                 await manager.snapshot()
                 snapshot_times.append(time.perf_counter() - start)
                 start = time.perf_counter()
-                async with manager.admission({"memory": "1MB"}):
+                async with manager.admission(
+                    AdmissionRequest(
+                        requirements=WorkloadRequirements.model_validate({"memory": "1MB"})
+                    )
+                ):
                     pass
                 admission_times.append(time.perf_counter() - start)
             print(
@@ -128,7 +132,13 @@ async def test_concurrent_work_never_exceeds_admission_limit(snapshot: ResourceS
 
         async def work() -> None:
             nonlocal active, peak, completed
-            async with manager.admission({"memory": "10MB"}, wait=True, wait_timeout_seconds=10):
+            async with manager.admission(
+                AdmissionRequest(
+                    requirements=WorkloadRequirements.model_validate({"memory": "10MB"}),
+                    wait=True,
+                    wait_timeout_seconds=10,
+                )
+            ):
                 async with lock:
                     active += 1
                     peak = max(peak, active)
@@ -142,4 +152,6 @@ async def test_concurrent_work_never_exceeds_admission_limit(snapshot: ResourceS
                 tasks.start_soon(work)
         assert completed == 20
         assert 1 <= peak <= config.max_concurrency
-        assert (await manager.capacity({"memory": "10MB"})).max_concurrency == 4
+        assert (
+            await manager.capacity(WorkloadRequirements.model_validate({"memory": "10MB"}))
+        ).max_concurrency == 4

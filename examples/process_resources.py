@@ -2,11 +2,11 @@
 
 import anyio
 
-from resourcera import ResourceManager
+from resourcera import ResourceConfig, ResourceManager
 
 
 async def main() -> None:
-    async with ResourceManager(scope="process") as resources:
+    async with ResourceManager(ResourceConfig(scope="process")) as resources:
         snapshot = await resources.snapshot()
         print("Process:", snapshot.process_id)
         for label, reading in (

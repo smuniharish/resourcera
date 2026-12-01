@@ -11,12 +11,12 @@ resource-aware admission.**
 
 Two `ResourceManager` methods make up the API:
 
-- `recommend_concurrency(requirements, *, min_concurrency=1, max_concurrency=None)`
-  returns a one-off `ConcurrencyRecommendation`.
-- `adaptive_concurrency(requirements, *, min_concurrency=1, max_concurrency=None,
-  max_waiters=None, wait_timeout_seconds=..., admission_wait_timeout_seconds=...)`
-  is an async context manager that yields a `ConcurrencyController`. Omitted
-  timeouts use configuration; explicit `None` waits indefinitely.
+- `recommend_concurrency(ConcurrencyRecommendationRequest(...))` returns a
+  one-off `ConcurrencyRecommendation`.
+- `adaptive_concurrency(AdaptiveConcurrencyRequest(...))` returns a
+  `ConcurrencyController`. Enter the controller as an async context to start
+  periodic adjustment and close it. Omitted timeouts use configuration; explicit
+  `None` waits indefinitely.
 
 `max_concurrency` defaults to `ResourceConfig.max_concurrency`. A recommendation
 or limit never leaves the `[min_concurrency, max_concurrency]` range.
@@ -24,10 +24,14 @@ or limit never leaves the `[min_concurrency, max_concurrency]` range.
 ## Recommendations
 
 ```python
+from resourcera import ConcurrencyRecommendationRequest, WorkloadRequirements
+
 recommendation = await manager.recommend_concurrency(
-    {"cpu": 1.0, "memory": "512MiB"},
-    min_concurrency=1,
-    max_concurrency=32,
+    ConcurrencyRecommendationRequest(
+        requirements=WorkloadRequirements(cpu=1.0, memory="512MiB"),
+        min_concurrency=1,
+        max_concurrency=32,
+    )
 )
 print(recommendation.recommended_limit)
 print(recommendation.limiting_resource)
@@ -62,10 +66,12 @@ needs, and optionally label it with a profile such as `io-bound`, `cpu-bound`,
 
 ```python
 recommendation = await manager.recommend_concurrency(
-    {"memory": "64MiB", "profile": "io-bound"},
-    max_concurrency=32,
+    ConcurrencyRecommendationRequest(
+        requirements=WorkloadRequirements(memory="64MiB", profile="io-bound"),
+        max_concurrency=32,
+    )
 )
-executor = ThreadPoolExecutor(max_workers=recommendation.recommended_limit)
+print("Suggested worker count:", recommendation.recommended_limit)
 ```
 
 A profile describes the workload category; it never invents resource demands.
@@ -76,14 +82,22 @@ disk, or network each task uses instead. RESOURCERA never applies a
 ## Adaptive controllers
 
 ```python
-async with manager.adaptive_concurrency(
-    {"cpu": 0.5, "memory": "256MiB"},
-    min_concurrency=1,
-    max_concurrency=50,
-) as controller:
+from resourcera import AdaptiveConcurrencyRequest, WorkloadRequirements
+
+controller = manager.adaptive_concurrency(
+    AdaptiveConcurrencyRequest(
+        requirements=WorkloadRequirements(cpu=0.5, memory="256MiB"),
+        min_concurrency=1,
+        max_concurrency=50,
+    )
+)
+async with controller:
     async with controller.slot():
         await execute_workload()
 ```
+
+Before context entry, the limit remains at the minimum unless `adjust()` is
+called explicitly; automatic periodic adjustment runs only inside the context.
 
 Each `slot()` is bounded by the controller's local limit and holds a logical
 lease. Because every slot holds a lease:
@@ -135,8 +149,8 @@ limit below the active count sooner.
   `total_pending_count` sums the two without double counting. Admission attempts
   include those currently being evaluated, not only those in the manager's queue.
   Use `manager.admission_state()` for the separate manager-wide queue.
-- `wait_timeout_seconds` bounds the permit wait, while
-  `admission_wait_timeout_seconds` independently bounds the subsequent lease wait.
+- `permit_timeout_seconds` bounds the permit wait, while
+  `admission_timeout_seconds` independently bounds the subsequent lease wait.
   Omitting either uses its `ResourceConfig` default: indefinitely for permits
   (`concurrency_wait_timeout_seconds=None`) and five seconds for admission.
   Passing `None` explicitly waits indefinitely at that stage; positive finite
@@ -157,6 +171,13 @@ limit below the active count sooner.
 This contract applies to adaptive controllers and to
 [remote controllers](remote-concurrency.md#ownership-threads-and-reuse).
 
+- **Manager.** A started `ResourceManager` belongs to the event loop that
+  started it. Call sampling, capacity, admission, reservation and refresh
+  operations on that loop; worker threads can marshal calls with
+  `anyio.from_thread.run`. `manager.close()` may also be awaited from another
+  loop: shutdown runs on the owner while that loop remains alive. Close the
+  manager before its owning loop exits; otherwise shutdown raises
+  `ManagerStateError` rather than claiming cleanup succeeded.
 - **Owner.** A controller belongs to one event loop: the loop running when it was
   created, otherwise the first event loop that successfully binds it. Ownership is
   the identity of that loop, checked together with the thread running it; thread
@@ -177,29 +198,49 @@ This contract applies to adaptive controllers and to
 - **Worker threads.** Marshal owner-only calls onto the owning loop with
   `anyio.from_thread.run_sync`, for example
   `anyio.from_thread.run_sync(controller.signal_overload)`.
-- **Shutdown.** `manager.close()` may run on another thread or event loop. It
-  marks each controller closed immediately and schedules waiter cancellation on
-  the owning loop; if that loop has already ended there is nothing to wake, and
-  closing still succeeds.
+- **Shutdown.** `manager.close()` may be called on another thread or event loop.
+  Once shutdown reaches the manager's owner loop, it marks its controllers
+  closed and schedules waiter cancellation on each controller's owning loop.
+  An already-closed manager can be closed again even after its owner loop ends.
 
-## ThreadPoolExecutor submissions
+## Executor submissions
 
 `ThreadPoolExecutor` has no public way to resize its workers after construction,
 and RESOURCERA does not touch its private internals. Instead, size the executor
 from a recommendation and bound *submissions* with a controller:
 
 ```python
-with ThreadPoolExecutor(max_workers=recommendation.recommended_limit) as executor:
+from concurrent.futures import ThreadPoolExecutor
+
+import anyio
+
+from resourcera import AdaptiveConcurrencyRequest, SyncCall, WorkloadRequirements
+
+executor = ThreadPoolExecutor(max_workers=recommendation.recommended_limit)
+try:
     async with manager.adaptive_concurrency(
-        {"memory": "64MiB"}, max_concurrency=recommendation.recommended_limit
+        AdaptiveConcurrencyRequest(
+            requirements=WorkloadRequirements(memory="64MiB"),
+            max_concurrency=recommendation.recommended_limit,
+        )
     ) as controller:
-        result = await controller.run_sync(executor, blocking_function, argument)
+        result = await controller.run_sync(
+            SyncCall(executor=executor, function=blocking_function, args=(argument,))
+        )
+finally:
+    await anyio.to_thread.run_sync(executor.shutdown)
 ```
 
-`run_sync` submits only while holding a slot, so the executor's queue cannot grow
-without bound. The permit and lease are released only after the submitted
-callable has finished:
+`run_sync` submits only while holding a slot. Calls through the controller are
+bounded, but independent submissions to the same executor are not. Submission
+and future cancellation run in AnyIO worker threads, so a slow `executor.submit()`
+or a cancellation callback does not block the event loop. Until shutdown or
+lease loss, the slot and its lease remain held until the submitted callable has
+finished:
 
+- If cancellation arrives while waiting for an AnyIO submission worker, no work
+  is submitted. If submission has already started, cancellation waits for its
+  result so that any submitted future can be handled safely.
 - If the caller is cancelled while the callable is still queued, the future is
   cancelled.
 - If the callable is already running, the cancellation is delivered after it
@@ -209,6 +250,16 @@ callable has finished:
 - Exceptions raised by the callable propagate to the caller.
 - `run_sync` never shuts the executor down. If the executor is already shut down,
   `submit` raises `RuntimeError` and the slot is released.
+
+`ProcessPoolExecutor` also works with picklable functions and arguments. Use a
+`spawn` multiprocessing context and the usual `if __name__ == "__main__"`
+guard; forking a multithreaded process is unsafe. Shut down the executor from a
+worker thread.
+
+Closing the manager invalidates its leases and cancels admitted contexts. It
+cannot stop an already running thread or process, so the lease may be released
+before that work finishes. Drain executor calls before closing the manager when
+their resource accounting must remain in force.
 
 ### Changing the physical worker count
 
@@ -256,12 +307,21 @@ it has no HTTP-client integration. Instead:
   [remote controller](remote-concurrency.md).
 
 ```python
+from resourcera import (
+    AdaptiveConcurrencyRequest,
+    ResourceConfig,
+    ResourceManager,
+    WorkloadRequirements,
+)
+
 config = ResourceConfig(network_capacity_bytes_per_second=125_000_000)
 async with (
     ResourceManager(config) as manager,
     manager.adaptive_concurrency(
-        {"network_bytes_per_second": 2_000_000 / 0.5},
-        max_concurrency=50,
+        AdaptiveConcurrencyRequest(
+            requirements=WorkloadRequirements(network_bytes_per_second=2_000_000 / 0.5),
+            max_concurrency=50,
+        )
     ) as controller,
 ):
     async with controller.slot():
@@ -283,12 +343,14 @@ fabricated.
 
 ```python
 async with manager.adaptive_concurrency(
-    {
-        "disk_read_bytes_per_second": 50_000_000,
-        "disk_write_bytes_per_second": 20_000_000,
-        "profile": "disk-bound",
-    },
-    max_concurrency=40,
+    AdaptiveConcurrencyRequest(
+        requirements=WorkloadRequirements(
+            disk_read_bytes_per_second=50_000_000,
+            disk_write_bytes_per_second=20_000_000,
+            profile="disk-bound",
+        ),
+        max_concurrency=40,
+    )
 ) as controller:
     async with controller.slot():
         await process_file(path)
@@ -296,8 +358,9 @@ async with manager.adaptive_concurrency(
 
 ## Observing a controller
 
-`controller.state` returns an immutable `ConcurrencyState` without performing
-any measurement. It contains:
+`controller.state` returns a detached `ConcurrencyState` without performing
+any measurement. Model attributes are frozen; its nested dictionaries can be
+modified locally without changing controller state. It contains:
 
 - the current and recommended limits;
 - the bounds;

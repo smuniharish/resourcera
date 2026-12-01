@@ -20,12 +20,18 @@ from pydantic import Field
 
 from resourcera.exceptions import ManagerStateError, ResourceError
 from resourcera.models import FrozenModel
+from resourcera.requests import (
+    RemoteConcurrencyConfig,
+    RemoteOverloadFeedback,
+    RemoteSuccessFeedback,
+)
 
 _OWNER_ERROR = (
     "controllers must be used from the event loop that owns them, on the thread running it; "
     "another or ended event loop cannot use them. From a worker thread, call "
     "anyio.from_thread.run_sync(...) instead"
 )
+_DEFAULT_OVERLOAD = RemoteOverloadFeedback()
 
 
 def _current_token() -> EventLoopToken | None:
@@ -43,16 +49,6 @@ def _schedule_in_loop(token: EventLoopToken, callback: Callable[[], None]) -> No
     if scheduler is None:
         raise RuntimeError("unsupported event loop for cross-thread notification")
     scheduler(callback)
-
-
-def _require_count(name: str, value: object, minimum: int) -> None:
-    """Reject non-integers (including ``bool`` and integral floats) and too-small counts."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an integer")
-    if value < minimum:
-        raise ValueError(
-            f"{name} must be positive" if minimum == 1 else f"{name} must be at least {minimum}"
-        )
 
 
 class _LoopOwner:
@@ -184,75 +180,33 @@ class RemoteConcurrencyController:
     then cleared; with fewer fresh outcomes the limit holds.
     """
 
-    def __init__(
-        self,
-        key: str,
-        *,
-        min_concurrency: int = 1,
-        initial_concurrency: int = 1,
-        max_concurrency: int = 32,
-        max_waiters: int = 128,
-        wait_timeout_seconds: float | None = None,
-        observation_window_seconds: float = 1.0,
-        cooldown_seconds: float = 1.0,
-        minimum_samples: int = 4,
-        history_size: int = 32,
-        max_samples: int = 256,
-        sample_max_age_seconds: float | None = None,
-    ) -> None:
-        if not key or not key.strip():
-            raise ValueError("key must not be empty")
-        values = (min_concurrency, initial_concurrency, max_concurrency, max_waiters)
-        if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
-            raise TypeError("concurrency bounds and max_waiters must be integers")
-        if not 1 <= min_concurrency <= initial_concurrency <= max_concurrency:
-            raise ValueError(
-                "require 1 <= min_concurrency <= initial_concurrency <= max_concurrency"
-            )
-        if max_waiters < 1:
-            raise ValueError("max_waiters must be positive")
-        if wait_timeout_seconds is not None and not 0 < wait_timeout_seconds < float("inf"):
-            raise ValueError("wait_timeout_seconds must be finite and positive")
-        if not 0 < observation_window_seconds < float("inf") or not 0 < cooldown_seconds < float(
-            "inf"
-        ):
-            raise ValueError("observation and cooldown durations must be finite and positive")
-        if isinstance(minimum_samples, bool) or not isinstance(minimum_samples, int):
-            raise TypeError("minimum_samples must be an integer")
-        if isinstance(history_size, bool) or not isinstance(history_size, int):
-            raise TypeError("history_size must be an integer")
-        if minimum_samples < 2 or not 1 <= history_size <= 1024:
-            raise ValueError("minimum_samples must be at least 2 and history_size must be 1-1024")
-        if isinstance(max_samples, bool) or not isinstance(max_samples, int):
-            raise TypeError("max_samples must be an integer")
-        if not minimum_samples <= max_samples <= 4096:
-            raise ValueError("max_samples must be between minimum_samples and 4096")
-        if sample_max_age_seconds is None:
-            sample_max_age_seconds = max(30.0, 4 * observation_window_seconds)
-        if not observation_window_seconds <= sample_max_age_seconds < float("inf"):
-            raise ValueError(
-                "sample_max_age_seconds must be finite and at least observation_window_seconds"
-            )
-        self.key = key
-        self._minimum = min_concurrency
-        self._initial = initial_concurrency
-        self._maximum = max_concurrency
-        self._max_waiters = max_waiters
-        self._timeout = wait_timeout_seconds
-        self._window = observation_window_seconds
-        self._cooldown = cooldown_seconds
-        self._minimum_samples = minimum_samples
-        self._limiter = anyio.CapacityLimiter(initial_concurrency)
+    def __init__(self, config: RemoteConcurrencyConfig) -> None:
+        if not isinstance(config, RemoteConcurrencyConfig):
+            raise TypeError("config must be a RemoteConcurrencyConfig")
+        self._key = config.key
+        self._minimum = config.min_concurrency
+        self._initial = config.initial_concurrency
+        self._maximum = config.max_concurrency
+        self._max_waiters = config.max_waiters
+        self._timeout = config.wait_timeout_seconds
+        self._window = config.observation_window_seconds
+        self._cooldown = config.cooldown_seconds
+        self._minimum_samples = config.minimum_samples
+        self._limiter = anyio.CapacityLimiter(config.initial_concurrency)
         self._waiting: set[anyio.CancelScope] = set()
-        self._history: deque[RemoteAdjustment] = deque(maxlen=history_size)
+        self._history: deque[RemoteAdjustment] = deque(maxlen=config.history_size)
         self._clock = time.monotonic
         self._window_started = self._clock()
         self._cooldown_until = 0.0
         self._successes = self._failures = 0
-        self._max_age = sample_max_age_seconds
+        self._max_age = (
+            max(30.0, 4 * config.observation_window_seconds)
+            if config.sample_max_age_seconds is None
+            else config.sample_max_age_seconds
+        )
         # (monotonic time, success, latency, remote queue wait); bounded by count and age.
         self._samples: deque[tuple[float, bool, float | None, float | None]] = deque(
-            maxlen=max_samples
+            maxlen=config.max_samples
         )
         self._overloads = self._timeouts = 0
         self._in_flight = 0
@@ -265,6 +219,11 @@ class RemoteConcurrencyController:
         self._closed = False
         self._entered = False
         self._owner = _LoopOwner()
+
+    @property
+    def key(self) -> str:
+        """The endpoint identity configured for this controller."""
+        return self._key
 
     @property
     def state(self) -> RemoteConcurrencyState:
@@ -310,19 +269,15 @@ class RemoteConcurrencyController:
                 )
             )
 
-    def report_success(
-        self, *, latency_seconds: float, remote_queue_wait_seconds: float | None = None
-    ) -> None:
+    def report_success(self, feedback: RemoteSuccessFeedback) -> None:
         """Record one successful request and cautiously increase on sustained feedback."""
         self._owner.check()
         if self._closed:
             raise ManagerStateError("the remote controller is closed")
-        if not 0 <= latency_seconds < float("inf"):
-            raise ValueError("latency_seconds must be finite and non-negative")
-        if remote_queue_wait_seconds is not None and not (
-            0 <= remote_queue_wait_seconds < float("inf")
-        ):
-            raise ValueError("remote_queue_wait_seconds must be finite and non-negative")
+        if not isinstance(feedback, RemoteSuccessFeedback):
+            raise TypeError("feedback must be a RemoteSuccessFeedback")
+        latency_seconds = feedback.latency_seconds
+        remote_queue_wait_seconds = feedback.remote_queue_wait_seconds
         self._successes += 1
         self._latency = (
             latency_seconds
@@ -381,32 +336,22 @@ class RemoteConcurrencyController:
             samples.popleft()
         samples.append((now, success, latency, queue_wait))
 
-    def report_overload(
-        self,
-        *,
-        status_code: int | None = None,
-        reason: Literal[
-            "overload", "timeout", "connection_failure", "network_failure"
-        ] = "overload",
-        retry_after: str | None = None,
-    ) -> None:
+    def report_overload(self, feedback: RemoteOverloadFeedback = _DEFAULT_OVERLOAD) -> None:
         """Report overload; repeated feedback during one cooldown is aggregated."""
         self._owner.check()
         if self._closed:
             raise ManagerStateError("the remote controller is closed")
-        if status_code is not None and status_code not in (429, 503):
-            raise ValueError("only HTTP 429 and 503 are overload status codes")
-        if reason not in ("overload", "timeout", "connection_failure", "network_failure"):
-            raise ValueError("invalid overload reason")
-        delay = _retry_after_seconds(retry_after)
+        if not isinstance(feedback, RemoteOverloadFeedback):
+            raise TypeError("feedback must be a RemoteOverloadFeedback")
+        delay = _retry_after_seconds(feedback.retry_after)
         now = self._clock()
         self._overloads += 1
-        if reason == "timeout":
+        if feedback.reason == "timeout":
             self._timeouts += 1
         if now >= self._cooldown_until:
             self._set_limit(
                 max(self._minimum, int(self._limiter.total_tokens) // 2),
-                f"Decreased multiplicatively after {status_code or reason}.",
+                f"Decreased multiplicatively after {feedback.status_code or feedback.reason}.",
             )
         self._cooldown_until = max(self._cooldown_until, now + max(self._cooldown, delay))
         self._window_started = now

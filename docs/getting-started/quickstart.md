@@ -3,22 +3,30 @@
 ```python
 import anyio
 
-from resourcera import AdmissionRejectedError, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    AdmissionRequest,
+    ResourceConfig,
+    ResourceManager,
+    Scope,
+    WorkloadRequirements,
+)
 
 
 async def main():
-    async with ResourceManager(scope="machine") as manager:
+    requirements = WorkloadRequirements(memory="64MiB")
+    async with ResourceManager(ResourceConfig(scope=Scope.MACHINE)) as manager:
         snapshot = await manager.snapshot()
         print(snapshot.memory.available_bytes.value)
         print(snapshot.memory.available_bytes.status)
 
-        estimate = await manager.capacity({"memory": "64MiB"})
+        estimate = await manager.capacity(requirements)
         print(estimate.max_concurrency, estimate.limiting_resource)
 
         try:
-            async with manager.admission({"memory": "64MiB"}) as decision:
+            async with manager.admission(AdmissionRequest(requirements=requirements)) as decision:
                 print("Accepted lease:", decision.lease_id)
-                await anyio.sleep(0.01)
+                print("Run your workload while the lease is held.")
         except AdmissionRejectedError as error:
             print("Rejected:", error.decision.reason)
 

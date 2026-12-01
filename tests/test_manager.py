@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 
@@ -6,7 +7,15 @@ import psutil
 import pytest
 from refresh_engine import InMemoryStateStore
 
-from resourcera import ManagerStateError, ResourceConfig, ResourceManager, UnsupportedScopeError
+from resourcera import (
+    ManagerStateError,
+    RemoteConcurrencyConfig,
+    ReservationRequest,
+    ResourceConfig,
+    ResourceManager,
+    UnsupportedScopeError,
+    WorkloadRequirements,
+)
 from resourcera.inventory import InventoryReport
 from resourcera.models import DeviceStatus, MetricStatus, Scope
 from resourcera.telemetry import SystemSampler
@@ -42,6 +51,49 @@ async def test_lifecycle_and_cached_snapshots(inventory_probe: None) -> None:
         await manager.snapshot()
     with pytest.raises(ManagerStateError):
         await manager.start()
+
+
+@pytest.mark.anyio
+async def test_running_manager_closes_from_other_event_loops(inventory_probe: None) -> None:
+    manager = ResourceManager(ResourceConfig(cpu_budget_fraction=1))
+    await manager.start()
+    runtime = manager._runtime
+    assert runtime is not None
+    with pytest.raises(RuntimeError, match="event loop"):
+        await anyio.to_thread.run_sync(lambda: anyio.run(manager.snapshot))
+    with pytest.raises(RuntimeError, match="event loop"):
+        await anyio.to_thread.run_sync(
+            lambda: anyio.run(
+                manager.reserve,
+                ReservationRequest(requirements=WorkloadRequirements(memory="1MiB")),
+            )
+        )
+    assert (await manager.admission_state()).active_reservations == 0
+
+    async def close_elsewhere() -> None:
+        await anyio.to_thread.run_sync(lambda: anyio.run(manager.close))
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+            for _ in range(3):
+                tasks.start_soon(close_elsewhere)
+    assert manager._state == "closed"
+    assert runtime._runner is not None and runtime._runner.done()
+    await manager.close()
+
+
+def test_stopped_owner_loop_does_not_deadlock_shutdown(inventory_probe: None) -> None:
+    manager = ResourceManager(ResourceConfig(cpu_budget_fraction=1))
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(manager.start())
+        with pytest.raises(ManagerStateError, match="event loop is not running"):
+            anyio.run(manager.close)
+        loop.run_until_complete(manager.close())
+    finally:
+        if manager._state != "closed":
+            loop.run_until_complete(manager.close())
+        loop.close()
 
 
 @pytest.mark.anyio
@@ -109,15 +161,21 @@ async def test_sampling_failure_remains_visible(
 
 @pytest.mark.anyio
 async def test_cancellation_during_start_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered = threading.Event()
+
     async def stuck(config: ResourceConfig) -> InventoryReport:
+        entered.set()
         await anyio.sleep_forever()
         raise AssertionError("unreachable")
 
     monkeypatch.setattr("resourcera.inventory.probe_inventory", stuck)
     manager = ResourceManager()
-    with anyio.move_on_after(0.1) as scope:
-        await manager.start()
-    assert scope.cancel_called
+    remote = manager.remote_concurrency(RemoteConcurrencyConfig(key="pre-start"))
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(manager.start)
+        assert await anyio.to_thread.run_sync(entered.wait, 10)
+        tasks.cancel_scope.cancel()
+    assert remote.state.closed
     await manager.close()
     with pytest.raises(ManagerStateError):
         await manager.snapshot()
@@ -157,12 +215,12 @@ async def test_timed_out_sampling_does_not_spawn_replacement_workers(
 
 def test_distributed_scope_is_explicitly_unsupported() -> None:
     with pytest.raises(UnsupportedScopeError):
-        ResourceManager(scope="distributed")
+        ResourceManager(ResourceConfig(scope="distributed"))
 
 
 @pytest.mark.anyio
 async def test_user_inventory_store_is_used(inventory_probe: None) -> None:
     store = InMemoryStateStore()
-    async with ResourceManager(inventory_store=store):
+    async with ResourceManager(ResourceConfig(inventory_store=store)):
         state = await store.load_all()
         assert "cpu" in state
