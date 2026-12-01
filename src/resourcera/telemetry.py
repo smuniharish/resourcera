@@ -201,6 +201,7 @@ class Telemetry:
     network_connections: Metric[int]
     pressure: PressureMetrics
     container_id: str | None
+    cgroup_path: str | None
     duration_seconds: float
     cpu_seconds: float
     warnings: tuple[str, ...]
@@ -678,6 +679,7 @@ class SystemSampler:
             network_connections=self._connections,
             pressure=pressure,
             container_id=limits.container_id,
+            cgroup_path=limits.cgroup_path,
             duration_seconds=time.perf_counter() - started,
             cpu_seconds=time.thread_time() - cpu_started,
             warnings=self._io_warnings,

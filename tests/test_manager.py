@@ -34,6 +34,14 @@ def inventory_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("resourcera.inventory.probe_inventory", probe)
 
 
+def test_config_is_optional_and_explicit_config_is_used_unchanged() -> None:
+    assert ResourceManager().config == ResourceConfig()
+    config = ResourceConfig(max_concurrency=8)
+    assert ResourceManager(config).config is config
+    with pytest.raises(TypeError, match="ResourceConfig"):
+        ResourceManager({"max_concurrency": 8})  # type: ignore[arg-type]
+
+
 @pytest.mark.anyio
 async def test_lifecycle_and_cached_snapshots(inventory_probe: None) -> None:
     manager = ResourceManager(ResourceConfig(cpu_memory_interval_seconds=60))

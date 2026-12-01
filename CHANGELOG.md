@@ -2,10 +2,20 @@
 
 ## Unreleased (0.4.0)
 
-- **Breaking:** manager configuration now uses only `ResourceConfig`, and
-  admission, reservation, concurrency, remote feedback and executor calls use
-  focused input objects. Capacity requires `WorkloadRequirements` rather than a
-  mapping. See the [migration guide](docs/getting-started/migration.md).
+- **Breaking:** manager configuration now uses only `ResourceConfig` (optional;
+  defaults apply when omitted), and admission, reservation, concurrency, remote
+  feedback and executor calls use focused input objects. Capacity takes an
+  optional `WorkloadRequirements` rather than a mapping. See the
+  [migration guide](docs/getting-started/migration.md).
+- `ResourceSnapshot.container_id` is set only for recognized container runtime
+  IDs (Docker, containerd CRI, CRI-O, Podman, Kubernetes); it is no longer the
+  cgroup leaf name, so systemd services and slices are not reported as
+  containers. The new `ResourceSnapshot.cgroup_path` carries the cgroup path.
+- Reject impractically small sampling intervals and CPU-budget windows
+  (minimums: 0.05 s CPU/memory and disk/network, 1 s inventory and budget
+  window, 0.01 s concurrency adjustment).
+- CI clean-installs the source distribution as well as the wheel and validates
+  installed metadata, version, `py.typed`, optional SDK absence and `pip check`.
 - `adaptive_concurrency()` returns the controller itself, which owns its async
   context and adjustment task, rather than a separate context wrapper.
 - Validate updates made by `model_copy` on configuration and request models;

@@ -14,6 +14,18 @@ result = await manager.capacity(requirements)
 print(result.max_concurrency, result.limiting_resource, result.assumptions)
 ```
 
+`capacity()` has two intentional modes, both read only the cached snapshot:
+
+- **With `WorkloadRequirements`:** `max_concurrency` is how many such workloads
+  fit, and `limiting_resource` names the binding dimension.
+- **Without requirements (`await manager.capacity()`):** a general headroom view.
+  `available` reports per-resource availability (CPU equivalents, memory bytes,
+  disk read/write and network bytes per second, accelerators) after pressure,
+  margins and claims, with status and reason for each. `safety_margin`,
+  `assumptions`, `snapshot_id` and `snapshot_age_seconds` are also populated.
+  `max_concurrency` and `limiting_resource` are always `None` because there is no
+  per-workload demand to divide by; no concurrency figure is invented.
+
 The estimate intersects fresh resource dimensions, applies pressure and margins,
 subtracts all cooperating logical claims, and enforces the configured concurrency
 ceiling. Unknown required data yields `max_concurrency=None`; a known exhausted

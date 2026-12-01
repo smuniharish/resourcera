@@ -931,6 +931,7 @@ class _Runtime:
             host_id=self._host_id,
             process_id=os.getpid(),
             container_id=sample.container_id,
+            cgroup_path=sample.cgroup_path,
             cpu=sample.cpu,
             memory=sample.memory,
             disk=sample.disk,

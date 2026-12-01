@@ -14,8 +14,18 @@
    uv run --locked --no-default-groups --group package python scripts/check_distributions.py "dist/*.whl" "dist/*.tar.gz"
    ```
 
-   Inspect the artifact metadata and test a clean Python 3.12 installation with
-   `pip check`. Keep only the intended release artifacts in `dist/` before upload.
+   The script also checks that the wheel `METADATA` and sdist `PKG-INFO` name,
+   version, Python requirement, license and author match `pyproject.toml`.
+   Then install each artifact independently into a fresh Python 3.12
+   environment, outside the source checkout, and validate the installed package
+   (metadata, version, import, `py.typed`, absence of optional SDKs, `pip check`):
+
+   ```shell
+   python -I scripts/check_distributions.py --installed
+   ```
+
+   CI does this for both the wheel and the sdist. Keep only the intended release
+   artifacts in `dist/` before upload.
 4. Verify core-only installation, the NVIDIA extra independently, and supported
    combinations without requiring hardware.
 5. After maintainer approval, upload the reviewed artifacts manually with

@@ -229,3 +229,22 @@ async def test_public_capacity_uses_cached_snapshot(monkeypatch: pytest.MonkeyPa
         result = await manager.capacity(WorkloadRequirements.model_validate({"memory": "1MB"}))
         assert result.snapshot_id == first.id
         assert result.available["memory"].unit == "bytes"
+        general = await manager.capacity()
+        assert general.snapshot_id == first.id
+        assert (general.max_concurrency, general.limiting_resource) == (None, None)
+        assert general.available.keys() == result.available.keys()
+        with pytest.raises(TypeError, match="WorkloadRequirements"):
+            await manager.capacity({"memory": "1MB"})  # type: ignore[arg-type]
+
+
+def test_capacity_without_requirements_reports_availability_only(
+    snapshot: ResourceSnapshot,
+) -> None:
+    general = estimate_capacity(snapshot, ResourceConfig())
+    sized = estimate_capacity(snapshot, ResourceConfig(), WorkloadRequirements(memory="1MB"))
+    assert general.max_concurrency is None
+    assert general.limiting_resource is None
+    assert general.available["memory"].value == sized.available["memory"].value
+    assert general.available["memory"].value is not None
+    assert general.safety_margin == ResourceConfig().safety_margin
+    assert sized.max_concurrency is not None

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from resourcera.models import LimitState
+
+_CONTAINER_HASH = re.compile(r"[0-9a-f]{64}")
+# systemd cgroup-driver scopes created by Docker, containerd CRI, CRI-O and Podman.
+_RUNTIME_SCOPE = re.compile(r"(?:docker|cri-containerd|crio|libpod)-([0-9a-f]{64})\.scope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +36,7 @@ class CgroupMeasurements:
     cpu_stats_detail: str | None = None
     container_id: str | None = None
     cpu_quota_domains: tuple[CpuQuotaDomain, ...] = ()
+    cgroup_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,16 +64,51 @@ def _mount_path(mountpoint: str, root: str, group: str) -> _Mount | None:
     return _Mount(mount, mount.joinpath(*relative.parts))
 
 
-def _find_mounts(cgroup_text: str, mountinfo_text: str) -> tuple[_Mount | None, _Mount | None, int]:
+def _cgroup_paths(cgroup_text: str) -> dict[str, str]:
     groups: dict[str, str] = {}
     for line in cgroup_text.splitlines():
         fields = line.split(":", 2)
-        if len(fields) != 3:
+        if len(fields) != 3 or not fields[2].startswith("/"):
             continue
         controllers = fields[1].split(",") if fields[1] else ["unified"]
         for controller in controllers:
             groups[controller] = fields[2]
+    return groups
 
+
+def container_id_from_cgroup(path: str) -> str | None:
+    """Return a runtime container ID only when the cgroup path identifies one.
+
+    Recognized forms are systemd scopes named ``docker-``, ``cri-containerd-``,
+    ``crio-`` or ``libpod-`` followed by a 64-hex ID, Docker cgroupfs paths
+    ``/docker/<id>``, and Kubernetes cgroupfs paths ``/kubepods.../pod<uid>/<id>``.
+    Services, slices, sessions and other cgroup names are not container IDs.
+    """
+    parts = PurePosixPath(path).parts[1:]
+    for index in range(len(parts) - 1, -1, -1):
+        part = parts[index]
+        scope = _RUNTIME_SCOPE.fullmatch(part)
+        if scope is not None:
+            return scope.group(1)
+        if index == 0 or _CONTAINER_HASH.fullmatch(part) is None:
+            continue
+        parent = parts[index - 1]
+        if parent == "docker" or (
+            parent.startswith("pod")
+            and any(ancestor.startswith("kubepods") for ancestor in parts[: index - 1])
+        ):
+            return part
+    return None
+
+
+def _container_id(groups: dict[str, str]) -> str | None:
+    found = {container_id_from_cgroup(path) for path in groups.values()} - {None}
+    # Hierarchies that name different containers are ambiguous, not evidence of either.
+    return found.pop() if len(found) == 1 else None
+
+
+def _find_mounts(cgroup_text: str, mountinfo_text: str) -> tuple[_Mount | None, _Mount | None, int]:
+    groups = _cgroup_paths(cgroup_text)
     cpu: _Mount | None = None
     memory: _Mount | None = None
     version = 0
@@ -245,9 +286,18 @@ def read_cgroup() -> CgroupMeasurements:
     cpu_usage, throttle, stats_detail = (
         _cpu_stats(cpu_mount, version) if cpu_mount else (None, None, unknown.detail)
     )
-    group_name = memory_mount.group_path.name if memory_mount else None
-    if memory_mount and memory_mount.group_path == memory_mount.mountpoint:
-        group_name = None
+    groups = _cgroup_paths(cgroup_text)
+    preferred = ("unified",) if version == 2 else ("memory", "cpu", "unified")
+    cgroup_path = next((groups[key] for key in preferred if key in groups), None)
     return CgroupMeasurements(
-        cpu, memory, available, usage, cpu_usage, throttle, stats_detail, group_name, quota_domains
+        cpu,
+        memory,
+        available,
+        usage,
+        cpu_usage,
+        throttle,
+        stats_detail,
+        _container_id(groups),
+        quota_domains,
+        cgroup_path,
     )

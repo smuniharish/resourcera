@@ -1,15 +1,153 @@
 from pathlib import Path
 
+import pytest
+
 from resourcera.cgroups import (
     CgroupLimit,
+    _container_id,
     _cpu_limit,
     _cpu_quota_domains,
     _cpu_stats,
     _find_mounts,
     _memory_limit,
     _Mount,
+    container_id_from_cgroup,
+    read_cgroup,
 )
 from resourcera.models import LimitState
+
+HEX = "0123456789abcdef" * 4
+OTHER_HEX = "fedcba9876543210" * 4
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"/system.slice/docker-{HEX}.scope",
+        f"/docker/{HEX}",
+        f"/docker/{HEX}/nested-child",
+        f"/system.slice/cri-containerd-{HEX}.scope",
+        f"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b.slice/cri-containerd-{HEX}.scope",
+        f"/kubepods/besteffort/pod5f3c9a1e-1111-2222-3333-444455556666/{HEX}",
+        f"/kubepods.slice/kubepods-pod1a2b.slice/crio-{HEX}.scope",
+        f"/machine.slice/libpod-{HEX}.scope/container",
+    ],
+)
+def test_recognized_runtime_paths_yield_container_id(path: str) -> None:
+    assert container_id_from_cgroup(path) == HEX
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/tenant/job",
+        "/system.slice/nginx.service",
+        "/system.slice",
+        "/user.slice/user-1000.slice/session-3.scope",
+        "/user.slice/user-1000.slice/user@1000.service/app.slice/vscode.scope",
+        "/init.scope",
+        "/system.slice/containerd.service",
+        "/system.slice/docker.service",
+        f"/user.slice/{HEX}",
+        f"/pod123/{HEX}",
+        f"/kubepods/burstable/{HEX}",
+        "/docker/not-a-container-id",
+        "/system.slice/docker-abc123.scope",
+        f"/system.slice/docker-{HEX.upper()}.scope",
+        f"/system.slice/crio-conmon-{HEX}.scope",
+        f"/default/{HEX}",
+        "",
+    ],
+)
+def test_non_container_and_ambiguous_paths_have_no_container_id(path: str) -> None:
+    assert container_id_from_cgroup(path) is None
+
+
+def test_conflicting_hierarchies_do_not_produce_an_identity() -> None:
+    assert _container_id({"cpu": f"/docker/{HEX}", "memory": f"/docker/{HEX}"}) == HEX
+    assert _container_id({"cpu": f"/docker/{HEX}", "name=systemd": "/"}) == HEX
+    assert _container_id({"cpu": f"/docker/{HEX}", "memory": f"/docker/{OTHER_HEX}"}) is None
+    assert _container_id({}) is None
+
+
+def _fake_proc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cgroup: str | None, mountinfo: str
+) -> None:
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    if cgroup is not None:
+        (proc / "cgroup").write_text(cgroup, encoding="utf-8")
+    (proc / "mountinfo").write_text(mountinfo, encoding="utf-8")
+
+    def path(value: str) -> Path:
+        prefix = "/proc/self/"
+        return proc / value.removeprefix(prefix) if value.startswith(prefix) else Path(value)
+
+    monkeypatch.setattr("resourcera.cgroups.sys.platform", "linux")
+    monkeypatch.setattr("resourcera.cgroups.Path", path)
+
+
+@pytest.mark.parametrize(
+    ("group", "expected_id"),
+    [
+        ("/system.slice/nginx.service", None),
+        ("/user.slice", None),
+        (f"/system.slice/docker-{HEX}.scope", HEX),
+        ("/", None),
+    ],
+)
+def test_read_cgroup_keeps_cgroup_path_separate_from_container_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, group: str, expected_id: str | None
+) -> None:
+    root = tmp_path / "fs"
+    leaf = root.joinpath(*group.strip("/").split("/")) if group != "/" else root
+    leaf.mkdir(parents=True, exist_ok=True)
+    (leaf / "cpu.max").write_text("max 100000", encoding="utf-8")
+    (leaf / "memory.max").write_text("max", encoding="utf-8")
+    (leaf / "memory.current").write_text("1", encoding="utf-8")
+    _fake_proc(monkeypatch, tmp_path, f"0::{group}\n", f"1 0 0:1 / {root} rw - cgroup2 cgroup rw")
+    result = read_cgroup()
+    assert result.cgroup_path == group
+    assert result.container_id == expected_id
+
+
+def test_read_cgroup_without_cgroup_file_reports_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_proc(monkeypatch, tmp_path, None, "")
+    result = read_cgroup()
+    assert result.cpu.state is LimitState.UNKNOWN
+    assert (result.container_id, result.cgroup_path) == (None, None)
+
+
+@pytest.mark.parametrize("cgroup", ["garbage\n", "0::relative/path\n", "1:cpu\n"])
+def test_read_cgroup_malformed_or_unsupported_layout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cgroup: str
+) -> None:
+    _fake_proc(monkeypatch, tmp_path, cgroup, "1 0 0:1 / /sys/fs/cgroup rw - tmpfs tmpfs rw")
+    result = read_cgroup()
+    assert result.cpu.state is LimitState.UNKNOWN
+    assert result.memory.state is LimitState.UNKNOWN
+    assert (result.container_id, result.cgroup_path) == (None, None)
+
+
+def test_v1_cgroup_path_uses_memory_hierarchy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cpu_root, memory_root = tmp_path / "cpu", tmp_path / "memory"
+    for root in (cpu_root, memory_root):
+        (root / "docker" / HEX).mkdir(parents=True)
+    _fake_proc(
+        monkeypatch,
+        tmp_path,
+        f"4:memory:/docker/{HEX}\n3:cpu,cpuacct:/docker/{HEX}\n1:name=systemd:/\n",
+        f"1 0 0:1 / {cpu_root} rw - cgroup cgroup rw,cpu,cpuacct\n"
+        f"2 0 0:2 / {memory_root} rw - cgroup cgroup rw,memory",
+    )
+    result = read_cgroup()
+    assert result.cgroup_path == f"/docker/{HEX}"
+    assert result.container_id == HEX
 
 
 def test_v2_hierarchy_uses_the_most_restrictive_ancestor(tmp_path: Path) -> None:

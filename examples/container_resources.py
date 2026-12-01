@@ -8,7 +8,8 @@ from resourcera import ResourceManager
 async def main() -> None:
     async with ResourceManager() as resources:
         snapshot = await resources.snapshot()
-        print("Container identity:", snapshot.container_id or "unknown")
+        print("Cgroup path:", snapshot.cgroup_path or "not applicable")
+        print("Container ID:", snapshot.container_id or "not identified")
         print("CPU quota state:", snapshot.cpu.quota_state.value)
         print(
             "CPU quota:",
