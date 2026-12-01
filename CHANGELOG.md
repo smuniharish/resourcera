@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.4.0)
+## Unreleased (0.5.0)
 
 - **Breaking:** manager configuration now uses only `ResourceConfig` (optional;
   defaults apply when omitted), and admission, reservation, concurrency, remote
@@ -33,6 +33,9 @@
   cancellation races process startup or child exit.
 - Run executor submissions off the event loop and retain their slots through
   cancellation until any submitted work has finished.
+
+## 0.4.0
+
 - Refresh runtime, optional, development, documentation, build, and transitive
   dependencies to current compatible stable releases.
 - Distinguish omitted admission timeouts (configured default) from an explicit

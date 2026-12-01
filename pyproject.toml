@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "resourcera"
-version = "0.4.0"
+version = "0.5.0"
 description = "Resource intelligence, capacity estimation, and resource-aware concurrency for Python applications."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,6 +14,7 @@ authors = [
   { name = "S MUNI HARISH", email = "samamuniharish@gmail.com" },
 ]
 classifiers = [
+  "Development Status :: 5 - Production/Stable",
   "Framework :: AsyncIO",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
