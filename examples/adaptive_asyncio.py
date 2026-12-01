@@ -2,27 +2,46 @@
 
 import asyncio
 
-from resourcera import ResourceManager
+import anyio
+
+from resourcera import (
+    AdaptiveConcurrencyRequest,
+    AdmissionRejectedError,
+    ResourceConfig,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def handle(number: int) -> int:
-    await asyncio.sleep(0.01)
+    await anyio.lowlevel.checkpoint()
     return number * 2
 
 
 async def main() -> None:
     async with (
-        ResourceManager(scope="machine") as manager,
-        manager.adaptive_concurrency({"memory": "32MiB"}, max_concurrency=20) as controller,
+        ResourceManager(ResourceConfig(scope="machine")) as manager,
+        manager.adaptive_concurrency(
+            AdaptiveConcurrencyRequest(
+                requirements=WorkloadRequirements(memory="32MiB"),
+                max_concurrency=20,
+                permit_timeout_seconds=5,
+                admission_timeout_seconds=1,
+            )
+        ) as controller,
     ):
         print("Initial limit:", controller.current_limit)
 
-        async def guarded(number: int) -> int:
-            async with controller.slot():
-                return await handle(number)
+        async def guarded(number: int) -> int | None:
+            try:
+                async with controller.slot():
+                    return await handle(number)
+            except AdmissionRejectedError as error:
+                print("Item rejected:", number, error.decision.reason)
+                return None
 
         results = await asyncio.gather(*(guarded(number) for number in range(30)))
-        print("Handled items:", len(results))
+        print("Handled items:", sum(result is not None for result in results))
         print("Limiting resource:", controller.state.limiting_resource)
 
 

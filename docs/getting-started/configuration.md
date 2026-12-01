@@ -2,6 +2,8 @@
 
 Pass a `ResourceConfig` explicitly. RESOURCERA does not read its own environment
 variables; applications may parse their environment and pass validated settings.
+It is the sole source of manager configuration; constructor keyword overrides are
+not accepted.
 
 ```python
 from resourcera import ResourceConfig, ResourceManager
@@ -48,6 +50,17 @@ must be real integers. Booleans, floats such as `2.0` and numeric strings such a
 `"8"` are rejected rather than coerced. The same applies to the concurrency
 bounds and `max_waiters` passed to `recommend_concurrency()`,
 `adaptive_concurrency()` and `remote_concurrency()`, which raise `TypeError`.
+Numeric intervals, budgets and margins accept numbers, not booleans or numeric
+strings; `sample_process_connections` accepts only a boolean.
+Scope names, provider paths, workload labels, and Retry-After values require
+strings; byte strings are not decoded implicitly. Memory requirements accept
+integer byte counts or human-readable size strings.
 
 See the [API reference](../api/index.md) and
 [coordination guide](../guide/coordination.md).
+
+Configuration and operation inputs have frozen attributes. Updating them with
+`model_copy(update=...)` validates the new values. The optional `inventory_store`
+is a caller-owned runtime object: it is excluded from JSON serialization and
+JSON schema, and even a deep model copy retains the same store. Restore it
+explicitly after deserializing configuration when needed.

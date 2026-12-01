@@ -1,18 +1,20 @@
 # Admission and adaptive concurrency
 
-`manager.admission(requirements)` returns an async context manager. Its accepted
+`manager.admission(request)` returns an async context manager. Its accepted
 decision contains the request, capacity estimate, limiting resource, freshness,
 margin, policy, reason, and lease ID. Insufficient or unknown capacity raises
 `AdmissionRejectedError`, whose `decision` explains the rejection.
 
 ```python
-from resourcera import AdmissionRejectedError
+from resourcera import AdmissionRejectedError, AdmissionRequest, WorkloadRequirements
 
 try:
     async with manager.admission(
-        {"cpu": 0.5, "memory": "1GiB", "priority": 5},
-        wait=True,
-        wait_timeout_seconds=3,
+        AdmissionRequest(
+            requirements=WorkloadRequirements(cpu=0.5, memory="1GiB", priority=5),
+            wait=True,
+            wait_timeout_seconds=3,
+        )
     ) as decision:
         await do_work()
 except AdmissionRejectedError as error:
@@ -56,7 +58,7 @@ admission never exceeds capacity or `max_concurrency`. There is no cross-process
 priority or fairness guarantee.
 
 Explicit `None` previously selected the configured timeout; it now means
-indefinite waiting. Omit the argument to retain the former behavior.
+indefinite waiting. Omit the request field to retain the former behavior.
 
 `await manager.admission_state()` reports the manager-local queue capacity,
 depth, oldest wait, priority distribution, owned reservations, rejections,

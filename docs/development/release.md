@@ -2,6 +2,8 @@
 
 1. Review the changelog, supported Python and dependency ranges, platform
    limitations, and package-name availability. A lookup does not reserve a name.
+   Repeat the [dependency license review](dependency-licenses.md) when
+   dependencies change.
 2. Run the full lint, type, branch-coverage, documentation, examples, diagram,
    lockfile, and cross-platform CI checks.
 3. Build the wheel and source distribution and inspect their contents and metadata:

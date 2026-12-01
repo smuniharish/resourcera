@@ -12,7 +12,6 @@ async def main() -> None:
         sample_process_connections=True,
     )
     async with ResourceManager(config) as resources:
-        await anyio.sleep(0.4)
         snapshot = await resources.snapshot()
         interfaces = snapshot.network
         if not interfaces:

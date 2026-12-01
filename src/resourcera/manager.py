@@ -9,18 +9,18 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, suppress
 from dataclasses import replace
-from enum import Enum
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, Self
+from typing import Self
 from uuid import uuid4
 from weakref import WeakSet
 
 import anyio
 from anyio.from_thread import BlockingPortal, start_blocking_portal
+from anyio.lowlevel import EventLoopToken
 from pydantic import ValidationError
 
 from resourcera.accelerators import (
@@ -32,13 +32,8 @@ from resourcera.accelerators import (
     run_platform,
     run_provider,
 )
-from resourcera.admission import AdmissionCoordinator
-from resourcera.concurrency import (
-    AdaptiveConcurrency,
-    ConcurrencyController,
-    recommend,
-    validate_bounds,
-)
+from resourcera.admission import AdmissionCoordinator, _Delivery
+from resourcera.concurrency import ConcurrencyController, recommend, validate_bounds
 from resourcera.config import ResourceConfig
 from resourcera.exceptions import (
     ManagerStateError,
@@ -66,17 +61,26 @@ from resourcera.models import (
     WorkloadRequirements,
 )
 from resourcera.overhead import OverheadController, OverheadState, managed_size
-from resourcera.remote import RemoteConcurrencyController, _require_count, _schedule_in_loop
+from resourcera.remote import RemoteConcurrencyController, _schedule_in_loop
+from resourcera.requests import (
+    AdaptiveConcurrencyRequest,
+    AdmissionRequest,
+    ConcurrencyRecommendationRequest,
+    RemoteConcurrencyConfig,
+    ReservationRequest,
+    _Unset,
+)
 from resourcera.telemetry import SystemSampler, Telemetry
-
-if TYPE_CHECKING:
-    from refresh_engine import StateStore
 
 _LOG = logging.getLogger(__name__)
 
 
-class _Unset(Enum):
-    TOKEN = 0
+def _lease_identifier(lease: ResourceLease | str) -> str:
+    value: object = lease.id if isinstance(lease, ResourceLease) else lease
+    if not isinstance(value, str):
+        raise TypeError("lease must be a ResourceLease or a string lease ID")
+    ReservationRequest.validate_lease_id(value)
+    return value
 
 
 async def _portal_call[T](portal: BlockingPortal, operation: Callable[[], Awaitable[T]]) -> T:
@@ -117,12 +121,9 @@ def _linux_link_socket() -> socket.socket:
 class _Runtime:
     """Own all sampler and refresh-engine tasks on one asyncio event loop."""
 
-    def __init__(
-        self, config: ResourceConfig, *, bridge: bool, inventory_store: StateStore | None
-    ) -> None:
+    def __init__(self, config: ResourceConfig, *, bridge: bool) -> None:
         self.config = config
         self.bridge = bridge
-        self._inventory_store = inventory_store
         self._inventory: InventoryRefresher | None = None
         self._coordinator: AdmissionCoordinator | None = None
         self._sampler: SystemSampler | None = None
@@ -172,7 +173,7 @@ class _Runtime:
         await self._coordinator.start()
         self._inventory = InventoryRefresher(
             self.config,
-            store=self._inventory_store,
+            store=self.config.inventory_store,
             on_refresh=self._inventory_changed,
             on_cost=self._inventory_cost,
         )
@@ -1006,39 +1007,68 @@ class _Runtime:
 
 
 class ResourceManager:
-    """Maintain cached resource observations without blocking the application loop."""
+    """Maintain cached observations on the event loop that starts the manager.
 
-    def __init__(
-        self,
-        config: ResourceConfig | None = None,
-        *,
-        scope: Scope | str | None = None,
-        sampling: Literal["hybrid"] | None = None,
-        overhead_policy: Literal["strict"] | None = None,
-        inventory_store: StateStore | None = None,
-    ) -> None:
-        settings = config.model_dump() if config is not None else {}
-        if scope is not None:
-            settings["scope"] = scope
-        if sampling is not None:
-            settings["sampling"] = sampling
-        if overhead_policy is not None:
-            settings["overhead_policy"] = overhead_policy
-        self.config = ResourceConfig.model_validate(settings)
+    Operations use that loop. ``close()`` may also be called from another running
+    loop and is marshaled to the owner; close before the owner loop exits.
+    """
+
+    def __init__(self, config: ResourceConfig | None = None) -> None:
+        if config is not None and not isinstance(config, ResourceConfig):
+            raise TypeError("config must be a ResourceConfig")
+        self._config = config if config is not None else ResourceConfig()
         if self.config.scope is Scope.DISTRIBUTED:
             raise UnsupportedScopeError("distributed discovery has no configured backend")
         self._state = "new"
-        self._inventory_store = inventory_store
-        self._lock = anyio.Lock()
+        self._lock: anyio.Lock | None = None
+        self._lifecycle_guard = threading.Lock()
+        self._owner_token: EventLoopToken | None = None
+        self._owner_thread: int | None = None
         self._runtime: _Runtime | None = None
         self._portal_context: AbstractContextManager[BlockingPortal] | None = None
         self._portal: BlockingPortal | None = None
         self._controllers: WeakSet[ConcurrencyController] = WeakSet()
         self._remote_controllers: WeakSet[RemoteConcurrencyController] = WeakSet()
 
+    @property
+    def config(self) -> ResourceConfig:
+        """The immutable configuration used for the manager's entire lifecycle."""
+        return self._config
+
+    def _lifecycle_owner(self) -> tuple[EventLoopToken, bool]:
+        token = anyio.lowlevel.current_token()
+        with self._lifecycle_guard:
+            if self._owner_token is None:
+                self._lock = anyio.Lock()
+                self._owner_thread = threading.get_ident()
+                self._owner_token = token
+            owner = self._owner_token
+            is_owner = (
+                owner.native_token is token.native_token
+                and self._owner_thread == threading.get_ident()
+            )
+        return owner, is_owner
+
+    def _require_owner(self) -> None:
+        owner = self._owner_token
+        token = anyio.lowlevel.current_token()
+        if owner is not None and (
+            owner.native_token is not token.native_token
+            or self._owner_thread != threading.get_ident()
+        ):
+            raise RuntimeError(
+                "ResourceManager operations belong to the event loop that started it; "
+                "use anyio.from_thread.run(...) to marshal calls"
+            )
+
     async def start(self) -> None:
         """Start monitoring and wait for the first cached observation."""
-        async with self._lock:
+        _, is_owner = self._lifecycle_owner()
+        if not is_owner:
+            self._require_owner()
+        lock = self._lock
+        assert lock is not None
+        async with lock:
             if self._state == "running":
                 return
             if self._state != "new":
@@ -1050,9 +1080,7 @@ class ResourceManager:
                     bridge = False
                 except RuntimeError:
                     bridge = True
-                self._runtime = _Runtime(
-                    self.config, bridge=bridge, inventory_store=self._inventory_store
-                )
+                self._runtime = _Runtime(self.config, bridge=bridge)
                 if bridge:
                     self._portal_context = start_blocking_portal(
                         backend="asyncio", name="resourcera-asyncio-bridge"
@@ -1064,84 +1092,80 @@ class ResourceManager:
                 self._state = "running"
             except BaseException:
                 with anyio.CancelScope(shield=True):
-                    await self._shutdown()
-                    self._state = "closed"
+                    with self._lifecycle_guard:
+                        self._state = "closing"
+                    self._close_controllers()
+                    try:
+                        await self._shutdown()
+                    finally:
+                        self._state = "closed"
                 raise
 
     async def snapshot(self) -> ResourceSnapshot:
         """Return the most recent in-memory snapshot; no discovery is performed."""
         if self._state != "running" or self._runtime is None:
             raise ManagerStateError("the resource manager is not running")
+        self._require_owner()
         return self._runtime.snapshot()
 
     async def _call_runtime[T](self, operation: Callable[[_Runtime], Awaitable[T]]) -> T:
         if self._state != "running" or self._runtime is None:
             raise ManagerStateError("the resource manager is not running")
+        self._require_owner()
         runtime = self._runtime
         if self._portal is not None:
             return await _portal_call(self._portal, lambda: operation(runtime))
         return await operation(runtime)
 
-    async def capacity(
-        self, requirements: WorkloadRequirements | Mapping[str, object] | None = None
-    ) -> CapacityResult:
+    async def capacity(self, requirements: WorkloadRequirements | None = None) -> CapacityResult:
         """Estimate capacity from the cached snapshot without running discovery."""
-        request = (
-            requirements
-            if requirements is None or isinstance(requirements, WorkloadRequirements)
-            else WorkloadRequirements.model_validate(requirements)
+        if requirements is not None and not isinstance(requirements, WorkloadRequirements):
+            raise TypeError("requirements must be a WorkloadRequirements")
+        return await self._call_runtime(
+            lambda runtime: runtime.coordinator().capacity(requirements)
         )
-        return await self._call_runtime(lambda runtime: runtime.coordinator().capacity(request))
 
     async def admission_state(self) -> AdmissionState:
         """Return this manager's admission queue and owned reservation counters."""
         return await self._call_runtime(lambda runtime: runtime.coordinator().state())
 
-    async def reserve(
-        self,
-        requirements: WorkloadRequirements | Mapping[str, object],
-        *,
-        lease_id: str | None = None,
-        wait: bool = False,
-        wait_timeout_seconds: float | _Unset | None = _Unset.TOKEN,
-        auto_renew: bool = True,
-    ) -> ResourceLease:
+    async def reserve(self, request: ReservationRequest) -> ResourceLease:
         """Acquire a logical lease, rejecting immediately unless bounded waiting is requested."""
-        request = (
-            requirements
-            if isinstance(requirements, WorkloadRequirements)
-            else WorkloadRequirements.model_validate(requirements)
-        )
-        actual_id = str(uuid4()) if lease_id is None else lease_id
-        attempt_id = str(uuid4())
-        delivery = threading.Event()
+        if not isinstance(request, ReservationRequest):
+            raise TypeError("request must be a ReservationRequest")
+        if self._state == "running":
+            self._require_owner()
+        actual_id = str(uuid4()) if request.lease_id is None else request.lease_id
+        delivery = _Delivery()
         duration = (
             self.config.admission_wait_timeout_seconds
-            if wait_timeout_seconds is _Unset.TOKEN
-            else wait_timeout_seconds
+            if request.wait_timeout_seconds is _Unset.TOKEN
+            else request.wait_timeout_seconds
         )
         runtime = self._runtime
         portal = self._portal
         try:
             lease = await self._call_runtime(
                 lambda active: active.coordinator().reserve(
-                    request,
+                    request.requirements,
                     lease_id=actual_id,
-                    wait=wait,
+                    wait=request.wait,
                     wait_timeout_seconds=duration,
-                    auto_renew=auto_renew,
-                    attempt_id=attempt_id,
+                    auto_renew=request.auto_renew,
                     delivery=delivery,
                 )
             )
-            # Shutdown may have begun while the lease crossed back to this task; it would
-            # already be released, so it must not be delivered.
-            if self._state != "running":
-                raise ManagerStateError(
-                    "the resource manager closed before the lease was delivered"
-                )
-            delivery.set()
-            return lease
+            result = lease.model_copy(deep=True)
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            # Serialize lease delivery with shutdown across event-loop threads.
+            with self._lifecycle_guard:
+                if self._state != "running":
+                    raise ManagerStateError(
+                        "the resource manager closed before the lease was delivered"
+                    )
+                if not delivery.deliver():
+                    raise ReservationError("the reservation was lost before it was delivered")
+            return result
         except BaseException:
             if runtime is not None and self._state != "closed":
                 with anyio.CancelScope(shield=True):
@@ -1149,47 +1173,39 @@ class ResourceManager:
                         if portal is not None:
                             await _portal_call(
                                 portal,
-                                lambda: runtime.coordinator().compensate(actual_id, attempt_id),
+                                lambda: runtime.coordinator().compensate(actual_id, delivery),
                             )
                         else:
-                            await runtime.coordinator().compensate(actual_id, attempt_id)
+                            await runtime.coordinator().compensate(actual_id, delivery)
                     except (ManagerStateError, ReservationError, RuntimeError):
                         _LOG.exception("Could not compensate an interrupted reservation attempt")
             raise
 
     async def reservation(self, lease: ResourceLease | str) -> ResourceLease:
         """Return the latest owned lease, or report its loss or expiration."""
-        lease_id = lease.id if isinstance(lease, ResourceLease) else lease
-        return await self._call_runtime(lambda runtime: runtime.coordinator().inspect(lease_id))
+        lease_id = _lease_identifier(lease)
+        lease = await self._call_runtime(lambda runtime: runtime.coordinator().inspect(lease_id))
+        return lease.model_copy(deep=True)
 
     async def renew(self, lease: ResourceLease | str) -> ResourceLease:
         """Renew an owned lease before its expiration."""
-        lease_id = lease.id if isinstance(lease, ResourceLease) else lease
-        return await self._call_runtime(lambda runtime: runtime.coordinator().renew(lease_id))
+        lease_id = _lease_identifier(lease)
+        renewed = await self._call_runtime(lambda runtime: runtime.coordinator().renew(lease_id))
+        return renewed.model_copy(deep=True)
 
     async def release(self, lease: ResourceLease | str) -> None:
         """Release an owned lease; repeating a successful release is harmless."""
-        lease_id = lease.id if isinstance(lease, ResourceLease) else lease
+        lease_id = _lease_identifier(lease)
         await self._call_runtime(lambda runtime: runtime.coordinator().release(lease_id))
 
-    def admission(
-        self,
-        requirements: WorkloadRequirements | Mapping[str, object],
-        *,
-        wait: bool = False,
-        wait_timeout_seconds: float | _Unset | None = _Unset.TOKEN,
-    ) -> _AdmissionContext:
+    def admission(self, request: AdmissionRequest) -> _AdmissionContext:
         """Create a cancellation-safe context for resource-aware work."""
-        return _AdmissionContext(
-            self, requirements, wait=wait, wait_timeout_seconds=wait_timeout_seconds
-        )
+        if not isinstance(request, AdmissionRequest):
+            raise TypeError("request must be an AdmissionRequest")
+        return _AdmissionContext(self, request)
 
     async def recommend_concurrency(
-        self,
-        requirements: WorkloadRequirements | Mapping[str, object],
-        *,
-        min_concurrency: int = 1,
-        max_concurrency: int | None = None,
+        self, request: ConcurrencyRecommendationRequest
     ) -> ConcurrencyRecommendation:
         """Recommend how many more operations of one workload fit right now.
 
@@ -1197,111 +1213,56 @@ class ResourceManager:
         by ``min_concurrency`` and ``max_concurrency`` (default: the configured ceiling), and
         unknown or stale required measurements yield the minimum with zero confidence.
         """
-        request = (
-            requirements
-            if isinstance(requirements, WorkloadRequirements)
-            else WorkloadRequirements.model_validate(requirements)
+        if not isinstance(request, ConcurrencyRecommendationRequest):
+            raise TypeError("request must be a ConcurrencyRecommendationRequest")
+        maximum = (
+            self.config.max_concurrency
+            if request.max_concurrency is None
+            else request.max_concurrency
         )
-        maximum = self.config.max_concurrency if max_concurrency is None else max_concurrency
-        validate_bounds(min_concurrency, maximum)
+        validate_bounds(request.min_concurrency, maximum)
         snapshot = await self.snapshot()
-        capacity = await self.capacity(request)
+        capacity = await self.capacity(request.requirements)
         return recommend(
-            capacity, snapshot, request, active=0, minimum=min_concurrency, maximum=maximum
+            capacity,
+            snapshot,
+            request.requirements,
+            active=0,
+            minimum=request.min_concurrency,
+            maximum=maximum,
         )
 
-    def adaptive_concurrency(
-        self,
-        requirements: WorkloadRequirements | Mapping[str, object],
-        *,
-        min_concurrency: int = 1,
-        max_concurrency: int | None = None,
-        max_waiters: int | None = None,
-        wait_timeout_seconds: float | _Unset | None = _Unset.TOKEN,
-        admission_wait_timeout_seconds: float | _Unset | None = _Unset.TOKEN,
-    ) -> AdaptiveConcurrency:
-        """Create a context that yields an adaptive controller for one workload.
+    def adaptive_concurrency(self, request: AdaptiveConcurrencyRequest) -> ConcurrencyController:
+        """Create an adaptive controller for one workload.
 
+        Enter the controller as an async context to start periodic adjustment and close it.
         Each ``controller.slot()`` holds a local permit and a logical lease. The limit adapts
         within the bounds; lowering it never cancels admitted work. ``max_waiters`` defaults to
         the configured admission queue bound. An omitted timeout uses its configured
         default; an explicit ``None`` waits until admission, cancellation, or shutdown.
         """
-        request = (
-            requirements
-            if isinstance(requirements, WorkloadRequirements)
-            else WorkloadRequirements.model_validate(requirements)
-        )
-        maximum = self.config.max_concurrency if max_concurrency is None else max_concurrency
-        validate_bounds(min_concurrency, maximum)
-        waiters = self.config.max_waiters if max_waiters is None else max_waiters
-        _require_count("max_waiters", waiters, 1)
-        permit_timeout = (
-            self.config.concurrency_wait_timeout_seconds
-            if wait_timeout_seconds is _Unset.TOKEN
-            else wait_timeout_seconds
-        )
-        admission_timeout = (
-            self.config.admission_wait_timeout_seconds
-            if admission_wait_timeout_seconds is _Unset.TOKEN
-            else admission_wait_timeout_seconds
-        )
-        if permit_timeout is not None and not 0 < permit_timeout < float("inf"):
-            raise ValueError("wait_timeout_seconds must be finite and positive")
-        if admission_timeout is not None and not 0 < admission_timeout < float("inf"):
-            raise ValueError("admission_wait_timeout_seconds must be finite and positive")
-        controller = ConcurrencyController(
-            self,
-            request,
-            minimum=min_concurrency,
-            maximum=maximum,
-            max_waiters=waiters,
-            wait_timeout_seconds=permit_timeout,
-            admission_wait_timeout_seconds=admission_timeout,
-        )
-        self._controllers.add(controller)
-        return AdaptiveConcurrency(controller)
+        return ConcurrencyController(self, request)
 
-    def remote_concurrency(
-        self,
-        key: str,
-        *,
-        min_concurrency: int = 1,
-        initial_concurrency: int = 1,
-        max_concurrency: int = 32,
-        max_waiters: int = 128,
-        wait_timeout_seconds: float | None = None,
-        observation_window_seconds: float = 1.0,
-        cooldown_seconds: float = 1.0,
-        minimum_samples: int = 4,
-        history_size: int = 32,
-        max_samples: int = 256,
-        sample_max_age_seconds: float | None = None,
-    ) -> RemoteConcurrencyController:
+    def _register_controller(self, controller: ConcurrencyController) -> None:
+        with self._lifecycle_guard:
+            if self._state in {"closing", "closed"}:
+                raise ManagerStateError("the resource manager is closing or closed")
+            self._controllers.add(controller)
+
+    def remote_concurrency(self, config: RemoteConcurrencyConfig) -> RemoteConcurrencyController:
         """Create an independent process-local controller for application feedback."""
-        if self._state in {"closing", "closed"}:
-            raise ManagerStateError("the resource manager is closing or closed")
-        controller = RemoteConcurrencyController(
-            key,
-            min_concurrency=min_concurrency,
-            initial_concurrency=initial_concurrency,
-            max_concurrency=max_concurrency,
-            max_waiters=max_waiters,
-            wait_timeout_seconds=wait_timeout_seconds,
-            observation_window_seconds=observation_window_seconds,
-            cooldown_seconds=cooldown_seconds,
-            minimum_samples=minimum_samples,
-            history_size=history_size,
-            max_samples=max_samples,
-            sample_max_age_seconds=sample_max_age_seconds,
-        )
-        self._remote_controllers.add(controller)
+        with self._lifecycle_guard:
+            if self._state in {"closing", "closed"}:
+                raise ManagerStateError("the resource manager is closing or closed")
+            controller = RemoteConcurrencyController(config)
+            self._remote_controllers.add(controller)
         return controller
 
     async def refresh_accelerators(self) -> tuple[AcceleratorDevice, ...]:
         """Perform bounded on-demand accelerator discovery and telemetry."""
         if self._state != "running" or self._runtime is None:
             raise ManagerStateError("the resource manager is not running")
+        self._require_owner()
         if self._portal is not None:
             return await _portal_call(self._portal, self._runtime.rescan_accelerators)
         return await self._runtime.rescan_accelerators()
@@ -1320,17 +1281,46 @@ class ResourceManager:
                 self._portal = None
                 self._portal_context = None
 
+    def _close_controllers(self) -> None:
+        for controller in tuple(self._controllers):
+            controller._close()
+        for controller in tuple(self._remote_controllers):
+            controller._close()
+
     async def close(self) -> None:
-        """Stop owned tasks and release the optional backend bridge."""
+        """Stop owned tasks, including when called from another event loop."""
         with anyio.CancelScope(shield=True):
-            async with self._lock:
+            with self._lifecycle_guard:
                 if self._state == "closed":
                     return
-                self._state = "closing"
-                for controller in tuple(self._controllers):
-                    controller._close()
-                for controller in tuple(self._remote_controllers):
-                    controller._close()
+            owner, is_owner = self._lifecycle_owner()
+            if is_owner:
+                await self._close_on_owner()
+            else:
+                native = owner.native_token
+                if isinstance(native, asyncio.AbstractEventLoop) and not native.is_running():
+                    raise ManagerStateError(
+                        "the resource manager's owning event loop is not running"
+                    )
+                try:
+                    await anyio.to_thread.run_sync(
+                        lambda: anyio.from_thread.run(self._close_on_owner, token=owner)
+                    )
+                except anyio.RunFinishedError as exc:
+                    raise ManagerStateError(
+                        "the resource manager's owning event loop ended before shutdown"
+                    ) from exc
+
+    async def _close_on_owner(self) -> None:
+        lock = self._lock
+        assert lock is not None
+        with anyio.CancelScope(shield=True):
+            async with lock:
+                if self._state == "closed":
+                    return
+                with self._lifecycle_guard:
+                    self._state = "closing"
+                self._close_controllers()
                 try:
                     await self._shutdown()
                 finally:
@@ -1345,18 +1335,13 @@ class ResourceManager:
 
 
 class _AdmissionContext:
-    def __init__(
-        self,
-        manager: ResourceManager,
-        requirements: WorkloadRequirements | Mapping[str, object],
-        *,
-        wait: bool,
-        wait_timeout_seconds: float | _Unset | None,
-    ) -> None:
+    def __init__(self, manager: ResourceManager, request: AdmissionRequest) -> None:
         self._manager = manager
-        self._requirements = requirements
-        self._wait = wait
-        self._wait_timeout_seconds = wait_timeout_seconds
+        self._request = ReservationRequest(
+            requirements=request.requirements,
+            wait=request.wait,
+            wait_timeout_seconds=request.wait_timeout_seconds,
+        )
         self._lease: ResourceLease | None = None
         self._scope: anyio.CancelScope | None = None
         self._closed = False
@@ -1366,19 +1351,13 @@ class _AdmissionContext:
         if self._lease is not None or self._closed:
             raise ManagerStateError("an admission context cannot be reused")
         if self._wait_scopes is None:
-            lease = await self._manager.reserve(
-                self._requirements, wait=self._wait, wait_timeout_seconds=self._wait_timeout_seconds
-            )
+            lease = await self._manager.reserve(self._request)
         else:
             waiting = anyio.CancelScope()
             self._wait_scopes[waiting] = time.monotonic()
             try:
                 with waiting:
-                    lease = await self._manager.reserve(
-                        self._requirements,
-                        wait=self._wait,
-                        wait_timeout_seconds=self._wait_timeout_seconds,
-                    )
+                    lease = await self._manager.reserve(self._request)
             finally:
                 self._wait_scopes.pop(waiting)
             if waiting.cancelled_caught:

@@ -9,7 +9,6 @@ async def main() -> None:
     config = ResourceConfig(cpu_memory_interval_seconds=0.25)
     requirements = WorkloadRequirements(cpu=0.25, memory="64MiB", profile="mixed")
     async with ResourceManager(config) as resources:
-        await anyio.sleep(0.4)
         result = await resources.capacity(requirements)
         print("Estimated concurrency:", result.max_concurrency)
         print("Limiting resource:", result.limiting_resource)

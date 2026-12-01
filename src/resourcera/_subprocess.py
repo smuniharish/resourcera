@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sys
+from contextlib import suppress
 from subprocess import DEVNULL, PIPE, STDOUT
 
 import anyio
+import anyio.lowlevel
 
 from resourcera.config import ResourceConfig
 from resourcera.exceptions import ProviderError
@@ -13,19 +15,22 @@ from resourcera.exceptions import ProviderError
 
 async def run_worker(module: str, config: ResourceConfig, *arguments: str) -> bytes:
     """Return bounded worker output, terminating the child on timeout or cancellation."""
+    await anyio.lowlevel.checkpoint_if_cancelled()
     try:
-        process = await anyio.open_process(
-            [sys.executable, "-m", module, *arguments],
-            stdin=DEVNULL,
-            stdout=PIPE,
-            stderr=STDOUT,
-        )
+        with anyio.CancelScope(shield=True):
+            process = await anyio.open_process(
+                [sys.executable, "-m", module, *arguments],
+                stdin=DEVNULL,
+                stdout=PIPE,
+                stderr=STDOUT,
+            )
     except OSError as exc:
         raise ProviderError(f"could not start {module}: {exc}") from exc
     chunks: list[bytes] = []
     size = 0
     limit = min(config.managed_state_budget_bytes, 1024 * 1024)
     try:
+        await anyio.lowlevel.checkpoint_if_cancelled()
         with anyio.fail_after(config.provider_timeout_seconds):
             if process.stdout is None:
                 raise ProviderError(f"{module} has no output stream")
@@ -47,7 +52,10 @@ async def run_worker(module: str, config: ResourceConfig, *arguments: str) -> by
         raise ProviderError(f"{module} timed out") from exc
     finally:
         with anyio.CancelScope(shield=True):
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-            await process.aclose()
+            try:
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
+            finally:
+                await process.aclose()

@@ -226,6 +226,6 @@ def test_increasing_safety_margin_never_increases_capacity(
 async def test_public_capacity_uses_cached_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     async with ResourceManager() as manager:
         first = await manager.snapshot()
-        result = await manager.capacity({"memory": "1MB"})
+        result = await manager.capacity(WorkloadRequirements.model_validate({"memory": "1MB"}))
         assert result.snapshot_id == first.id
         assert result.available["memory"].unit == "bytes"

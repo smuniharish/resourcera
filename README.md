@@ -65,18 +65,28 @@ compatible driver and NVML library. To install from a checkout, use
 ```python
 import anyio
 
-from resourcera import AdmissionRejectedError, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    AdmissionRequest,
+    ResourceConfig,
+    ResourceManager,
+    Scope,
+    WorkloadRequirements,
+)
 
 
 async def main():
-    async with ResourceManager(scope="machine") as resources:
+    config = ResourceConfig(scope=Scope.MACHINE)
+    requirements = WorkloadRequirements(memory="64MiB")
+    async with ResourceManager(config) as resources:
         snapshot = await resources.snapshot()
-        print("Available memory:", snapshot.memory.available_bytes.value, "bytes")
+        memory = snapshot.memory.available_bytes
+        print("Available memory:", memory.value, memory.unit, memory.status.value)
 
         try:
-            async with resources.admission({"memory": "64MiB"}) as decision:
+            async with resources.admission(AdmissionRequest(requirements=requirements)) as decision:
                 print("Admitted:", decision.lease_id)
-                await anyio.sleep(0.01)  # Your workload goes here.
+                print("Run your workload while the lease is held.")
         except AdmissionRejectedError as error:
             print("Not admitted:", error.decision.reason)
 
@@ -94,16 +104,27 @@ Instead of `asyncio.Semaphore(100)` or `ThreadPoolExecutor(max_workers=10)`, let
 capacity decide:
 
 ```python
+from resourcera import (
+    AdaptiveConcurrencyRequest,
+    ConcurrencyRecommendationRequest,
+    WorkloadRequirements,
+)
+
 async with resources.adaptive_concurrency(
-    {"cpu": 0.5, "memory": "256MiB"}, max_concurrency=50
+    AdaptiveConcurrencyRequest(
+        requirements=WorkloadRequirements(cpu=0.5, memory="256MiB"), max_concurrency=50
+    )
 ) as controller:
     async with controller.slot():
         await do_work()
 
 recommendation = await resources.recommend_concurrency(
-    {"memory": "64MiB", "profile": "io-bound"}, max_concurrency=32
+    ConcurrencyRecommendationRequest(
+        requirements=WorkloadRequirements(memory="64MiB", profile="io-bound"),
+        max_concurrency=32,
+    )
 )
-executor = ThreadPoolExecutor(max_workers=recommendation.recommended_limit)
+print("Suggested worker count:", recommendation.recommended_limit)
 ```
 
 Each slot holds a real lease. Limits fall immediately when capacity drops and

@@ -36,7 +36,7 @@ framework.
    Waiting must be explicitly requested and bounded.
 6. To replace a hardcoded semaphore, limiter, or executor size, use
    `recommend_concurrency` for a one-off limit or `adaptive_concurrency` with
-   `controller.slot()` / `controller.run_sync(executor, ...)` for adjusting
+   `controller.slot()` / `controller.run_sync(SyncCall(...))` for adjusting
    limits. Keep application limits such as connection pools as `max_concurrency`.
 7. Run focused application tests, including rejection, cancellation, and cleanup.
    Re-run the setup check when practical.
@@ -46,19 +46,25 @@ framework.
 ```python
 import anyio
 
-from resourcera import AdmissionRejectedError, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    AdmissionRequest,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def main():
     async with ResourceManager() as resources:
         snapshot = await resources.snapshot()
         print("Memory status:", snapshot.memory.available_bytes.status)
-        estimate = await resources.capacity({"memory": "64MiB"})
+        requirements = WorkloadRequirements(memory="64MiB")
+        estimate = await resources.capacity(requirements)
         print("Capacity:", estimate.max_concurrency, estimate.limiting_resource)
         try:
-            async with resources.admission({"memory": "64MiB"}) as decision:
+            async with resources.admission(AdmissionRequest(requirements=requirements)) as decision:
                 print("Admitted:", decision.lease_id)
-                await anyio.sleep(0.01)
+                print("Run your workload while the lease is held.")
         except AdmissionRejectedError as error:
             print("Not admitted:", error.decision.reason)
 

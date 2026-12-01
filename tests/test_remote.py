@@ -14,11 +14,17 @@ from hypothesis import strategies as st
 
 from resourcera import (
     AdmissionRejectedError,
+    AdmissionRequest,
     ManagerStateError,
+    RemoteConcurrencyConfig,
     RemoteConcurrencyController,
     RemoteConcurrencyRejectedError,
+    RemoteOverloadFeedback,
+    RemoteSuccessFeedback,
+    ReservationRequest,
     ResourceConfig,
     ResourceManager,
+    WorkloadRequirements,
 )
 from resourcera import remote as remote_module
 from resourcera.models import ResourceSnapshot
@@ -41,21 +47,25 @@ def fake_clock(controller: RemoteConcurrencyController) -> list[float]:
 async def test_remote_feedback_is_burst_aggregated_and_recovers() -> None:
     async with (
         RemoteConcurrencyController(
-            "first", initial_concurrency=3, max_concurrency=8, observation_window_seconds=1
+            RemoteConcurrencyConfig(
+                key="first", initial_concurrency=3, max_concurrency=8, observation_window_seconds=1
+            )
         ) as first,
-        RemoteConcurrencyController("second", initial_concurrency=3) as second,
+        RemoteConcurrencyController(
+            RemoteConcurrencyConfig(key="second", initial_concurrency=3)
+        ) as second,
     ):
         now = [0.0]
         first._clock = lambda: now[0]
         first._window_started = 0.0
         for _ in range(4):
-            first.report_success(latency_seconds=0.1)
+            first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert first.state.current_limit == 3
         now[0] = 1.0
-        first.report_success(latency_seconds=0.1)
+        first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert first.state.current_limit == 4
-        first.report_overload(status_code=429)
-        first.report_overload(status_code=503)
+        first.report_overload(RemoteOverloadFeedback(status_code=429))
+        first.report_overload(RemoteOverloadFeedback(status_code=503))
         assert first.state.current_limit == 2
         assert first.state.overload_count == 2
         assert second.state.current_limit == 3
@@ -66,61 +76,75 @@ async def test_remote_feedback_is_burst_aggregated_and_recovers() -> None:
         assert first.state.current_limit == 2
         now[0] = 3.0
         for _ in range(4):
-            first.report_success(latency_seconds=0.1)
+            first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert first.state.current_limit == 2
         now[0] = 4.0
         for _ in range(4):
-            first.report_success(latency_seconds=0.1)
+            first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert first.state.current_limit == 2
         first.report_capacity(None)
         now[0] = 5.0
         for _ in range(4):
-            first.report_success(latency_seconds=0.1)
+            first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert first.state.current_limit == 3
         assert [change.new_limit for change in first.state.history] == [4, 2, 3]
 
 
 @pytest.mark.anyio
 async def test_latency_and_non_overload_failures_prevent_increase() -> None:
-    async with RemoteConcurrencyController("endpoint", minimum_samples=2) as controller:
+    async with RemoteConcurrencyController(
+        RemoteConcurrencyConfig(key="endpoint", minimum_samples=2)
+    ) as controller:
         now = [0.0]
         controller._clock = lambda: now[0]
         controller._window_started = 0.0
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         controller.report_failure(kind="invalid_request")
         now[0] = 1.0
-        controller.report_success(latency_seconds=2.0)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=2.0))
         assert controller.state.current_limit == 1
         assert controller.state.overload_count == 0
         assert "Holding" in controller.state.adjustment_reason
         with pytest.raises(ValueError):
-            controller.report_overload(status_code=401)
+            controller.report_overload(RemoteOverloadFeedback.model_validate({"status_code": 401}))
         with pytest.raises(ValueError):
-            controller.report_success(latency_seconds=math.nan)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=math.nan))
 
 
 @pytest.mark.anyio
 async def test_remote_queue_wait_inhibits_ramp_until_it_recovers() -> None:
     async with RemoteConcurrencyController(
-        "endpoint", initial_concurrency=1, max_concurrency=4, minimum_samples=2
+        RemoteConcurrencyConfig(
+            key="endpoint", initial_concurrency=1, max_concurrency=4, minimum_samples=2
+        )
     ) as controller:
         now = [0.0]
         controller._clock = lambda: now[0]
         controller._window_started = 0.0
-        controller.report_success(latency_seconds=0.1, remote_queue_wait_seconds=0.01)
+        controller.report_success(
+            RemoteSuccessFeedback(latency_seconds=0.1, remote_queue_wait_seconds=0.01)
+        )
         now[0] = 1.0
-        controller.report_success(latency_seconds=0.1, remote_queue_wait_seconds=0.5)
+        controller.report_success(
+            RemoteSuccessFeedback(latency_seconds=0.1, remote_queue_wait_seconds=0.5)
+        )
         assert controller.state.current_limit == 1
         assert controller.state.remote_queue_wait_seconds == pytest.approx(0.108)
         assert "remote queue wait" in controller.state.adjustment_reason
         for _ in range(20):
-            controller.report_success(latency_seconds=0.1, remote_queue_wait_seconds=0.01)
+            controller.report_success(
+                RemoteSuccessFeedback(latency_seconds=0.1, remote_queue_wait_seconds=0.01)
+            )
         now[0] = 2.0
-        controller.report_success(latency_seconds=0.1, remote_queue_wait_seconds=0.01)
+        controller.report_success(
+            RemoteSuccessFeedback(latency_seconds=0.1, remote_queue_wait_seconds=0.01)
+        )
         assert controller.state.current_limit == 2
         before = controller.state.success_count
         with pytest.raises(ValueError, match="remote_queue_wait_seconds"):
-            controller.report_success(latency_seconds=0.1, remote_queue_wait_seconds=math.nan)
+            controller.report_success(
+                RemoteSuccessFeedback(latency_seconds=0.1, remote_queue_wait_seconds=math.nan)
+            )
         assert controller.state.success_count == before
 
 
@@ -136,7 +160,7 @@ def test_retry_after_validation() -> None:
 @pytest.mark.anyio
 async def test_remote_queue_timeout_cancellation_and_shutdown() -> None:
     async with RemoteConcurrencyController(
-        "endpoint", max_waiters=1, wait_timeout_seconds=0.1
+        RemoteConcurrencyConfig(key="endpoint", max_waiters=1, wait_timeout_seconds=0.1)
     ) as controller:
         finished = anyio.Event()
 
@@ -159,7 +183,7 @@ async def test_remote_queue_timeout_cancellation_and_shutdown() -> None:
         assert (controller.state.in_flight, controller.state.pending_count) == (0, 0)
 
     manager = ResourceManager()
-    controller = manager.remote_concurrency("shutdown")
+    controller = manager.remote_concurrency(RemoteConcurrencyConfig(key="shutdown"))
     async with controller:
         async with controller.slot():
             errors: list[Exception] = []
@@ -184,9 +208,9 @@ async def test_remote_queue_timeout_cancellation_and_shutdown() -> None:
 @pytest.mark.anyio
 async def test_retry_after_delays_new_requests_without_blocking_event_loop() -> None:
     async with RemoteConcurrencyController(
-        "endpoint", initial_concurrency=2, wait_timeout_seconds=0.1
+        RemoteConcurrencyConfig(key="endpoint", initial_concurrency=2, wait_timeout_seconds=0.1)
     ) as controller:
-        controller.report_overload(status_code=429, retry_after="1")
+        controller.report_overload(RemoteOverloadFeedback(status_code=429, retry_after="1"))
         ticked = anyio.Event()
 
         async def tick() -> None:
@@ -205,8 +229,10 @@ async def test_retry_after_delays_new_requests_without_blocking_event_loop() -> 
 
 @pytest.mark.anyio
 async def test_cancellation_during_cooldown_releases_remote_permit() -> None:
-    async with RemoteConcurrencyController("endpoint", cooldown_seconds=0.1) as controller:
-        controller.report_overload(status_code=503)
+    async with RemoteConcurrencyController(
+        RemoteConcurrencyConfig(key="endpoint", cooldown_seconds=0.1)
+    ) as controller:
+        controller.report_overload(RemoteOverloadFeedback(status_code=503))
         done = anyio.Event()
         scopes: list[anyio.CancelScope] = []
 
@@ -237,11 +263,13 @@ async def test_cancellation_during_cooldown_releases_remote_permit() -> None:
 @pytest.mark.anyio
 async def test_many_remote_calls_remain_bounded() -> None:
     async with RemoteConcurrencyController(
-        "gateway",
-        initial_concurrency=3,
-        max_concurrency=8,
-        max_waiters=200,
-        observation_window_seconds=60,
+        RemoteConcurrencyConfig(
+            key="gateway",
+            initial_concurrency=3,
+            max_concurrency=8,
+            max_waiters=200,
+            observation_window_seconds=60,
+        )
     ) as controller:
         active = 0
         peak = 0
@@ -255,7 +283,7 @@ async def test_many_remote_calls_remain_bounded() -> None:
                 await anyio.sleep(0.001)
                 active -= 1
                 completed += 1
-                controller.report_success(latency_seconds=0.001)
+                controller.report_success(RemoteSuccessFeedback(latency_seconds=0.001))
 
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
@@ -270,7 +298,9 @@ async def test_many_remote_calls_remain_bounded() -> None:
 @pytest.mark.parametrize("total", [40, 200, 500, 1000])
 async def test_remote_bounded_producers_complete_work(total: int) -> None:
     async with RemoteConcurrencyController(
-        "gateway", initial_concurrency=3, max_waiters=40, observation_window_seconds=60
+        RemoteConcurrencyConfig(
+            key="gateway", initial_concurrency=3, max_waiters=40, observation_window_seconds=60
+        )
     ) as controller:
         completed = 0
         peak = 0
@@ -282,7 +312,7 @@ async def test_remote_bounded_producers_complete_work(total: int) -> None:
                     peak = max(peak, controller.state.in_flight)
                     await anyio.sleep(0.001)
                     completed += 1
-                    controller.report_success(latency_seconds=0.001)
+                    controller.report_success(RemoteSuccessFeedback(latency_seconds=0.001))
 
         with anyio.fail_after(10):
             async with anyio.create_task_group() as tasks:
@@ -296,11 +326,13 @@ async def test_remote_bounded_producers_complete_work(total: int) -> None:
 @pytest.mark.anyio
 async def test_simulated_gateway_capacity_drop_and_recovery() -> None:
     async with RemoteConcurrencyController(
-        "gateway",
-        initial_concurrency=3,
-        max_concurrency=16,
-        observation_window_seconds=1,
-        cooldown_seconds=2,
+        RemoteConcurrencyConfig(
+            key="gateway",
+            initial_concurrency=3,
+            max_concurrency=16,
+            observation_window_seconds=1,
+            cooldown_seconds=2,
+        )
     ) as controller:
         now = [0.0]
         controller._clock = lambda: now[0]
@@ -314,10 +346,10 @@ async def test_simulated_gateway_capacity_drop_and_recovery() -> None:
             limits.append(limit)
             naive_overloads += 16 - capacity
             for _ in range(min(limit, capacity)):
-                controller.report_success(latency_seconds=0.1)
+                controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
             for _ in range(max(0, limit - capacity)):
                 overloads += 1
-                controller.report_overload(status_code=429)
+                controller.report_overload(RemoteOverloadFeedback(status_code=429))
         assert max(limits[:20]) >= 6
         assert min(limits[20:35]) <= 3
         assert max(limits[35:]) >= 6
@@ -327,15 +359,17 @@ async def test_simulated_gateway_capacity_drop_and_recovery() -> None:
 
 @pytest.mark.anyio
 async def test_feedback_is_bound_to_the_owning_event_loop_thread() -> None:
-    async with RemoteConcurrencyController("endpoint", minimum_samples=2) as controller:
+    async with RemoteConcurrencyController(
+        RemoteConcurrencyConfig(key="endpoint", minimum_samples=2)
+    ) as controller:
 
         def direct() -> None:
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
 
         with pytest.raises(RuntimeError, match="from_thread"):
             await anyio.to_thread.run_sync(direct)
         for call in (
-            lambda: controller.report_overload(status_code=429),
+            lambda: controller.report_overload(RemoteOverloadFeedback(status_code=429)),
             lambda: controller.report_failure(kind="authentication"),
             lambda: controller.report_capacity(1),
         ):
@@ -345,8 +379,12 @@ async def test_feedback_is_bound_to_the_owning_event_loop_thread() -> None:
         assert (state.success_count, state.overload_count, state.failure_count) == (0, 0, 0)
 
         def marshalled() -> None:
-            anyio.from_thread.run_sync(lambda: controller.report_success(latency_seconds=0.1))
-            anyio.from_thread.run_sync(lambda: controller.report_overload(status_code=503))
+            anyio.from_thread.run_sync(
+                lambda: controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
+            )
+            anyio.from_thread.run_sync(
+                lambda: controller.report_overload(RemoteOverloadFeedback(status_code=503))
+            )
 
         await anyio.to_thread.run_sync(marshalled)
         assert (controller.state.success_count, controller.state.overload_count) == (1, 1)
@@ -354,7 +392,9 @@ async def test_feedback_is_bound_to_the_owning_event_loop_thread() -> None:
 
 @pytest.mark.anyio
 async def test_controller_created_off_loop_binds_on_first_loop_use() -> None:
-    controller = await anyio.to_thread.run_sync(lambda: RemoteConcurrencyController("lazy"))
+    controller = await anyio.to_thread.run_sync(
+        lambda: RemoteConcurrencyController(RemoteConcurrencyConfig(key="lazy"))
+    )
     async with controller:
         async with controller.slot():
             assert controller.state.in_flight == 1
@@ -366,7 +406,9 @@ async def test_controller_created_off_loop_binds_on_first_loop_use() -> None:
 
 @pytest.mark.anyio
 async def test_remote_controller_operations_reject_foreign_threads() -> None:
-    controller = RemoteConcurrencyController("endpoint", initial_concurrency=2)
+    controller = RemoteConcurrencyController(
+        RemoteConcurrencyConfig(key="endpoint", initial_concurrency=2)
+    )
 
     async def foreign(call: Callable[[], Awaitable[object]]) -> None:
         # A separate event loop in a worker thread: a real but unsupported caller.
@@ -386,7 +428,7 @@ async def test_remote_controller_operations_reject_foreign_threads() -> None:
         await slot.__aexit__(None, None, None)
         assert controller.state.in_flight == 0
     assert controller.state.closed
-    other = RemoteConcurrencyController("other")
+    other = RemoteConcurrencyController(RemoteConcurrencyConfig(key="other"))
     await foreign(other.__aenter__)
     assert not other._entered
 
@@ -395,7 +437,7 @@ async def test_remote_controller_operations_reject_foreign_threads() -> None:
 async def test_manager_close_from_another_thread_wakes_waiters_on_the_owner_loop() -> None:
     # Created outside any event loop so the manager can be closed from another loop.
     manager = await anyio.to_thread.run_sync(ResourceManager)
-    controller = manager.remote_concurrency("endpoint", max_waiters=2)
+    controller = manager.remote_concurrency(RemoteConcurrencyConfig(key="endpoint", max_waiters=2))
     outcomes: list[str] = []
 
     async def waiter() -> None:
@@ -414,7 +456,7 @@ async def test_manager_close_from_another_thread_wakes_waiters_on_the_owner_loop
             # The flag is set at once; waiter cancellation runs on this loop.
             assert controller.state.closed
             with pytest.raises(ManagerStateError):
-                controller.report_success(latency_seconds=0.1)
+                controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.in_flight == 1
     assert outcomes == ["woken"]
     assert (controller.state.in_flight, controller.state.pending_count) == (0, 0)
@@ -431,7 +473,7 @@ def _race_first_use(controller: RemoteConcurrencyController, racers: int) -> lis
         return token()
 
     async def use() -> None:
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
 
     def race() -> None:
         try:
@@ -456,7 +498,7 @@ def _race_first_use(controller: RemoteConcurrencyController, racers: int) -> lis
 
 def test_simultaneous_first_use_binds_exactly_one_owner() -> None:
     for _ in range(3):
-        controller = RemoteConcurrencyController("race")
+        controller = RemoteConcurrencyController(RemoteConcurrencyConfig(key="race"))
         results = _race_first_use(controller, 8)
         assert sorted(results) == [False] * 7 + [True]
         owner = controller._owner._thread
@@ -488,14 +530,14 @@ def _counters(controller: RemoteConcurrencyController) -> tuple[object, ...]:
 
 async def _bind_in_this_loop(controller: RemoteConcurrencyController) -> object:
     async with controller.slot():
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
     return anyio.lowlevel.current_token().native_token
 
 
 def _owner_only_calls(controller: RemoteConcurrencyController) -> list[Callable[[], object]]:
     return [
-        lambda: controller.report_success(latency_seconds=0.1),
-        lambda: controller.report_overload(status_code=503),
+        lambda: controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1)),
+        lambda: controller.report_overload(RemoteOverloadFeedback(status_code=503)),
         lambda: controller.report_failure(kind="authentication"),
         lambda: controller.report_capacity(1),
         lambda: controller.state,
@@ -506,7 +548,9 @@ def _owner_only_calls(controller: RemoteConcurrencyController) -> list[Callable[
     ("first", "later"), [("asyncio", "asyncio"), ("trio", "trio"), ("asyncio", "trio")]
 )
 def test_controller_rejects_other_loops_after_its_loop_ends(first: str, later: str) -> None:
-    controller = RemoteConcurrencyController("endpoint", initial_concurrency=2)
+    controller = RemoteConcurrencyController(
+        RemoteConcurrencyConfig(key="endpoint", initial_concurrency=2)
+    )
     owner_loop = anyio.run(_bind_in_this_loop, controller, backend=first)
     owner_thread = controller._owner._thread
     assert owner_thread == threading.get_ident()
@@ -539,7 +583,7 @@ def test_controller_rejects_other_loops_after_its_loop_ends(first: str, later: s
 
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_off_loop_controller_binds_permanently_to_its_first_loop(backend: str) -> None:
-    controller = RemoteConcurrencyController("lazy")
+    controller = RemoteConcurrencyController(RemoteConcurrencyConfig(key="lazy"))
     # Before binding, reads are allowed from anywhere, even outside an event loop.
     assert controller.state.success_count == 0
     with ThreadPoolExecutor(1) as executor:
@@ -552,7 +596,7 @@ def test_off_loop_controller_binds_permanently_to_its_first_loop(backend: str) -
     assert _counters(controller)[0] == 1
 
     async def rebind() -> None:
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
 
     with pytest.raises(RuntimeError, match="from_thread"):
         anyio.run(rebind, backend=backend)
@@ -563,7 +607,7 @@ def test_off_loop_controller_binds_permanently_to_its_first_loop(backend: str) -
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_manager_close_after_the_owning_loop_ended(backend: str) -> None:
     manager = ResourceManager()
-    controller = manager.remote_concurrency("endpoint")
+    controller = manager.remote_concurrency(RemoteConcurrencyConfig(key="endpoint"))
     anyio.run(_bind_in_this_loop, controller, backend=backend)
 
     # Waking waiters is scheduled onto the ended owning loop, which rejects it quietly.
@@ -578,12 +622,12 @@ def test_manager_close_after_the_owning_loop_ended(backend: str) -> None:
 
 @pytest.mark.anyio
 async def test_feedback_from_loop_callbacks_on_the_owning_loop_is_allowed() -> None:
-    controller = RemoteConcurrencyController("endpoint")
+    controller = RemoteConcurrencyController(RemoteConcurrencyConfig(key="endpoint"))
     async with controller:
         done = anyio.Event()
 
         def callback() -> None:
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
             done.set()
 
         # A plain loop callback runs on the owning loop without a task of its own.
@@ -596,18 +640,20 @@ async def test_feedback_from_loop_callbacks_on_the_owning_loop_is_allowed() -> N
 @pytest.mark.anyio
 async def test_concurrent_feedback_from_many_tasks_is_consistent() -> None:
     async with RemoteConcurrencyController(
-        "endpoint", initial_concurrency=4, max_concurrency=8, max_waiters=200
+        RemoteConcurrencyConfig(
+            key="endpoint", initial_concurrency=4, max_concurrency=8, max_waiters=200
+        )
     ) as controller:
 
         async def call(index: int) -> None:
             async with controller.slot():
                 await anyio.lowlevel.checkpoint()
                 if index % 10 == 0:
-                    controller.report_overload(status_code=429)
+                    controller.report_overload(RemoteOverloadFeedback(status_code=429))
                 elif index % 10 == 1:
                     controller.report_failure(kind="application_error")
                 else:
-                    controller.report_success(latency_seconds=0.01)
+                    controller.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
 
         async with anyio.create_task_group() as tasks:
             for index in range(200):
@@ -621,14 +667,16 @@ async def test_concurrent_feedback_from_many_tasks_is_consistent() -> None:
 @pytest.mark.anyio
 async def test_feedback_racing_shutdown_is_rejected_without_corrupting_state() -> None:
     manager = ResourceManager()
-    controller = manager.remote_concurrency("endpoint", initial_concurrency=2)
+    controller = manager.remote_concurrency(
+        RemoteConcurrencyConfig(key="endpoint", initial_concurrency=2)
+    )
     async with controller:
         async with controller.slot():
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
             await manager.close()
             for call in (
-                lambda: controller.report_success(latency_seconds=0.1),
-                lambda: controller.report_overload(status_code=429),
+                lambda: controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1)),
+                lambda: controller.report_overload(RemoteOverloadFeedback(status_code=429)),
                 lambda: controller.report_failure(kind="authentication"),
                 lambda: controller.report_capacity(1),
             ):
@@ -644,29 +692,33 @@ async def test_feedback_racing_shutdown_is_rejected_without_corrupting_state() -
             async with controller.slot():
                 pytest.fail("a closed controller admitted work")
     with pytest.raises(ManagerStateError):
-        manager.remote_concurrency("late")
+        manager.remote_concurrency(RemoteConcurrencyConfig(key="late"))
 
 
 @pytest.mark.anyio
 async def test_low_volume_feedback_needs_minimum_fresh_samples_not_a_full_window() -> None:
     async with RemoteConcurrencyController(
-        "quiet",
-        initial_concurrency=1,
-        max_concurrency=4,
-        minimum_samples=4,
-        sample_max_age_seconds=60,
+        RemoteConcurrencyConfig(
+            key="quiet",
+            initial_concurrency=1,
+            max_concurrency=4,
+            minimum_samples=4,
+            sample_max_age_seconds=60,
+        )
     ) as controller:
         now = fake_clock(controller)
         for _ in range(3):
             now[0] += 15
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.current_limit == 1
         assert controller.state.history == ()
         now[0] += 15
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.current_limit == 2
 
-    async with RemoteConcurrencyController("idle", initial_concurrency=3) as idle:
+    async with RemoteConcurrencyController(
+        RemoteConcurrencyConfig(key="idle", initial_concurrency=3)
+    ) as idle:
         now = fake_clock(idle)
         now[0] = 86_400
         state = idle.state
@@ -677,43 +729,52 @@ async def test_low_volume_feedback_needs_minimum_fresh_samples_not_a_full_window
 @pytest.mark.anyio
 async def test_stale_samples_expire_and_lose_influence() -> None:
     async with RemoteConcurrencyController(
-        "sparse", initial_concurrency=1, minimum_samples=4, sample_max_age_seconds=60
+        RemoteConcurrencyConfig(
+            key="sparse", initial_concurrency=1, minimum_samples=4, sample_max_age_seconds=60
+        )
     ) as controller:
         now = fake_clock(controller)
         # Outcomes spaced beyond the maximum age never accumulate into evidence.
         for _ in range(10):
             now[0] += 600
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.current_limit == 1
         assert len(controller._samples) == 1
 
     async with RemoteConcurrencyController(
-        "recovered", initial_concurrency=2, minimum_samples=4, sample_max_age_seconds=60
+        RemoteConcurrencyConfig(
+            key="recovered", initial_concurrency=2, minimum_samples=4, sample_max_age_seconds=60
+        )
     ) as controller:
         now = fake_clock(controller)
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         for _ in range(3):
             controller.report_failure(kind="application_error")
         # Old failures would hold the limit; once they expire, fresh successes decide.
         now[0] = 120
         for _ in range(4):
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.current_limit == 3
 
     async with RemoteConcurrencyController(
-        "slow-then-fast", initial_concurrency=2, minimum_samples=4, sample_max_age_seconds=60
+        RemoteConcurrencyConfig(
+            key="slow-then-fast",
+            initial_concurrency=2,
+            minimum_samples=4,
+            sample_max_age_seconds=60,
+        )
     ) as controller:
         now = fake_clock(controller)
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         now[0] = 1
         for _ in range(3):
-            controller.report_success(latency_seconds=5.0)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=5.0))
         # Recent slow outcomes count, so the window holds.
         assert controller.state.current_limit == 2
         assert "Holding" in controller.state.adjustment_reason
         now[0] = 2
         for _ in range(4):
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         # The healthy window is judged on its own latency, not on a smoothed history.
         assert controller.state.current_limit == 3
 
@@ -721,17 +782,19 @@ async def test_stale_samples_expire_and_lose_influence() -> None:
 @pytest.mark.anyio
 async def test_observation_window_memory_is_bounded() -> None:
     async with RemoteConcurrencyController(
-        "flood", initial_concurrency=2, max_samples=16, cooldown_seconds=1
+        RemoteConcurrencyConfig(
+            key="flood", initial_concurrency=2, max_samples=16, cooldown_seconds=1
+        )
     ) as controller:
         now = fake_clock(controller)
-        controller.report_overload(status_code=429)
+        controller.report_overload(RemoteOverloadFeedback(status_code=429))
         for _ in range(10_000):
-            controller.report_success(latency_seconds=0.01)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
             controller.report_failure(kind="invalid_request")
         assert len(controller._samples) == 16
         assert controller.state.current_limit == 1
         now[0] = 1
-        controller.report_success(latency_seconds=0.01)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
         # Eight failures among the sixteen most recent outcomes hold the limit.
         assert controller.state.current_limit == 1
         assert len(controller._samples) == 0
@@ -739,31 +802,48 @@ async def test_observation_window_memory_is_bounded() -> None:
 
 def test_observation_window_parameters_are_validated() -> None:
     with pytest.raises(ValueError, match="max_samples"):
-        RemoteConcurrencyController("x", minimum_samples=8, max_samples=4)
+        RemoteConcurrencyController(
+            RemoteConcurrencyConfig(key="x", minimum_samples=8, max_samples=4)
+        )
     with pytest.raises(ValueError, match="max_samples"):
-        RemoteConcurrencyController("x", max_samples=5000)
+        RemoteConcurrencyController(
+            RemoteConcurrencyConfig.model_validate({"key": "x", "max_samples": 5000})
+        )
     with pytest.raises(TypeError, match="max_samples"):
-        RemoteConcurrencyController("x", max_samples=True)
+        RemoteConcurrencyController(RemoteConcurrencyConfig(key="x", max_samples=True))
     with pytest.raises(ValueError, match="sample_max_age_seconds"):
-        RemoteConcurrencyController("x", observation_window_seconds=10, sample_max_age_seconds=5)
+        RemoteConcurrencyController(
+            RemoteConcurrencyConfig(
+                key="x", observation_window_seconds=10, sample_max_age_seconds=5
+            )
+        )
     with pytest.raises(ValueError, match="sample_max_age_seconds"):
-        RemoteConcurrencyController("x", sample_max_age_seconds=math.inf)
-    assert RemoteConcurrencyController("x", observation_window_seconds=20)._max_age == 80
+        RemoteConcurrencyController(
+            RemoteConcurrencyConfig(key="x", sample_max_age_seconds=math.inf)
+        )
+    assert (
+        RemoteConcurrencyController(
+            RemoteConcurrencyConfig(key="x", observation_window_seconds=20)
+        )._max_age
+        == 80
+    )
 
 
 @pytest.mark.anyio
 async def test_high_volume_bursts_increase_at_most_once_per_window() -> None:
     async with RemoteConcurrencyController(
-        "busy", initial_concurrency=2, max_concurrency=32, observation_window_seconds=1
+        RemoteConcurrencyConfig(
+            key="busy", initial_concurrency=2, max_concurrency=32, observation_window_seconds=1
+        )
     ) as controller:
         now = fake_clock(controller)
         for window in range(1, 4):
             now[0] = window - 0.5
             for _ in range(1000):
-                controller.report_success(latency_seconds=0.01)
+                controller.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
             assert controller.state.current_limit == 1 + window
             now[0] = window
-            controller.report_success(latency_seconds=0.01)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
             assert controller.state.current_limit == 2 + window
         assert len(controller.state.history) == 3
 
@@ -771,36 +851,38 @@ async def test_high_volume_bursts_increase_at_most_once_per_window() -> None:
 @pytest.mark.anyio
 async def test_non_overload_failures_never_decrease_and_congestion_recovers() -> None:
     async with RemoteConcurrencyController(
-        "endpoint", initial_concurrency=4, max_concurrency=8, cooldown_seconds=1
+        RemoteConcurrencyConfig(
+            key="endpoint", initial_concurrency=4, max_concurrency=8, cooldown_seconds=1
+        )
     ) as controller:
         now = fake_clock(controller)
         for kind in ("authentication", "invalid_request", "application_error"):
             controller.report_failure(kind=kind)
         assert (controller.state.current_limit, controller.state.overload_count) == (4, 0)
-        controller.report_overload(reason="timeout")
+        controller.report_overload(RemoteOverloadFeedback(reason="timeout"))
         assert (controller.state.current_limit, controller.state.timeout_count) == (2, 1)
         now[0] = 0.5
         for _ in range(40):
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.current_limit == 2
         now[0] = 1.0
-        controller.report_success(latency_seconds=0.1)
+        controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.current_limit == 3
         now[0] = 2.0
         for _ in range(4):
-            controller.report_success(latency_seconds=0.1)
+            controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert controller.state.current_limit == 4
 
 
 @pytest.mark.anyio
 async def test_retry_after_extends_cooldown_and_expiry_restores_fast_admission() -> None:
     async with RemoteConcurrencyController(
-        "endpoint", initial_concurrency=2, cooldown_seconds=1
+        RemoteConcurrencyConfig(key="endpoint", initial_concurrency=2, cooldown_seconds=1)
     ) as controller:
         now = fake_clock(controller)
-        controller.report_overload(status_code=429, retry_after="5")
+        controller.report_overload(RemoteOverloadFeedback(status_code=429, retry_after="5"))
         assert controller.state.cooldown_remaining_seconds == 5
-        controller.report_overload(status_code=503)
+        controller.report_overload(RemoteOverloadFeedback(status_code=503))
         assert controller.state.current_limit == 1
         assert controller.state.cooldown_remaining_seconds == 5
         now[0] = 5.0
@@ -813,7 +895,9 @@ async def test_retry_after_extends_cooldown_and_expiry_restores_fast_admission()
 @pytest.mark.anyio
 async def test_capacity_drop_while_requests_are_active_drains_before_admitting() -> None:
     async with RemoteConcurrencyController(
-        "endpoint", initial_concurrency=4, max_concurrency=8, max_waiters=4
+        RemoteConcurrencyConfig(
+            key="endpoint", initial_concurrency=4, max_concurrency=8, max_waiters=4
+        )
     ) as controller:
         holders = [anyio.Event() for _ in range(4)]
         admitted = anyio.Event()
@@ -869,14 +953,16 @@ async def test_capacity_drop_while_requests_are_active_drains_before_admitting()
 def test_feedback_sequences_keep_the_limit_within_bounds(operations: list[tuple]) -> None:
     async def apply() -> None:
         controller = RemoteConcurrencyController(
-            "property", min_concurrency=2, initial_concurrency=3, max_concurrency=10
+            RemoteConcurrencyConfig(
+                key="property", min_concurrency=2, initial_concurrency=3, max_concurrency=10
+            )
         )
         now = fake_clock(controller)
         for name, value in operations:
             if name == "success":
-                controller.report_success(latency_seconds=value)
+                controller.report_success(RemoteSuccessFeedback(latency_seconds=value))
             elif name == "overload":
-                controller.report_overload(status_code=value)
+                controller.report_overload(RemoteOverloadFeedback(status_code=value))
             elif name == "failure":
                 controller.report_failure(kind=value)
             elif name == "capacity":
@@ -911,7 +997,9 @@ async def test_local_and_remote_admission_release_both_on_every_path(
 ) -> None:
     memory = {"memory": "1GB"}
     manager = await _local_manager(snapshot)
-    remote = manager.remote_concurrency("endpoint", wait_timeout_seconds=0.05)
+    remote = manager.remote_concurrency(
+        RemoteConcurrencyConfig(key="endpoint", wait_timeout_seconds=0.05)
+    )
 
     async def assert_no_leaks() -> None:
         state = await manager.admission_state()
@@ -922,11 +1010,20 @@ async def test_local_and_remote_admission_release_both_on_every_path(
         async with remote:
             async with remote.slot():
                 with pytest.raises(RemoteConcurrencyRejectedError, match="timed out"):
-                    async with manager.admission(memory), remote.slot():
+                    async with (
+                        manager.admission(
+                            AdmissionRequest(
+                                requirements=WorkloadRequirements.model_validate(memory)
+                            )
+                        ),
+                        remote.slot(),
+                    ):
                         pytest.fail("the remote permit is exhausted")
                 assert (await manager.admission_state()).active_reservations == 0
                 with anyio.CancelScope() as scope:
-                    async with manager.admission(memory):
+                    async with manager.admission(
+                        AdmissionRequest(requirements=WorkloadRequirements.model_validate(memory))
+                    ):
                         scope.cancel()
                         async with remote.slot():
                             pytest.fail("cancelled while waiting for the remote permit")
@@ -935,28 +1032,53 @@ async def test_local_and_remote_admission_release_both_on_every_path(
             await assert_no_leaks()
 
             with pytest.raises(OSError, match="workload failed"):
-                async with manager.admission(memory), remote.slot():
+                async with (
+                    manager.admission(
+                        AdmissionRequest(requirements=WorkloadRequirements.model_validate(memory))
+                    ),
+                    remote.slot(),
+                ):
                     raise OSError("workload failed")
             await assert_no_leaks()
 
             with anyio.CancelScope() as scope:
-                async with manager.admission(memory), remote.slot():
+                async with (
+                    manager.admission(
+                        AdmissionRequest(requirements=WorkloadRequirements.model_validate(memory))
+                    ),
+                    remote.slot(),
+                ):
                     scope.cancel()
                     await anyio.sleep_forever()
             assert scope.cancelled_caught
             await assert_no_leaks()
 
-            held = [await manager.reserve(memory) for _ in range(2)]
+            held = [
+                await manager.reserve(
+                    ReservationRequest(requirements=WorkloadRequirements.model_validate(memory))
+                )
+                for _ in range(2)
+            ]
             with pytest.raises(AdmissionRejectedError):
-                async with remote.slot(), manager.admission(memory):
+                async with (
+                    remote.slot(),
+                    manager.admission(
+                        AdmissionRequest(requirements=WorkloadRequirements.model_validate(memory))
+                    ),
+                ):
                     pytest.fail("local capacity is exhausted")
             for lease in held:
                 await manager.release(lease)
             await assert_no_leaks()
 
             for _ in range(50):
-                async with manager.admission(memory), remote.slot():
-                    remote.report_success(latency_seconds=0.01)
+                async with (
+                    manager.admission(
+                        AdmissionRequest(requirements=WorkloadRequirements.model_validate(memory))
+                    ),
+                    remote.slot(),
+                ):
+                    remote.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
             await assert_no_leaks()
             assert remote.state.success_count == 50
     finally:

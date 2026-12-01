@@ -79,7 +79,12 @@ Create a manager, inspect a snapshot, and protect the lifetime of your work:
 ```python
 import anyio
 
-from resourcera import AdmissionRejectedError, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    AdmissionRequest,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def main():
@@ -87,9 +92,10 @@ async def main():
         snapshot = await resources.snapshot()
         print("Memory status:", snapshot.memory.available_bytes.status)
         try:
-            async with resources.admission({"memory": "64MiB"}) as decision:
+            request = AdmissionRequest(requirements=WorkloadRequirements(memory="64MiB"))
+            async with resources.admission(request) as decision:
                 print("Admitted:", decision.lease_id)
-                await anyio.sleep(0.01)
+                print("Run your workload while the lease is held.")
         except AdmissionRejectedError as error:
             print("Not admitted:", error.decision.reason)
 

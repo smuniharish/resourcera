@@ -1,6 +1,6 @@
 # Workloads, capacity, and coordination
 
-Specify at least one measured demand using `WorkloadRequirements` or a mapping.
+Specify at least one measured demand using `WorkloadRequirements`.
 CPU is expressed in CPU equivalents; memory accepts values such as `"1GiB"`;
 disk and network demands are bytes per second. Accelerator memory is per device.
 Profile names label workloads but do not infer demands.
@@ -10,20 +10,22 @@ Profile names label workloads but do not infer demands.
 unknown; zero means known capacity is exhausted. Disk and network capacity
 estimates require explicit throughput ceilings in `ResourceConfig`.
 
-`manager.admission(requirements)` is an async context manager. Rejection raises
+`manager.admission(AdmissionRequest(requirements=requirements))` is an async context manager. Rejection raises
 `AdmissionRejectedError` with a decision. Waiting is off by default; `wait=True`
 uses a finite timeout and bounded queue. Keep the context open until work finishes;
 lease loss cancels protected work and surfaces `ReservationError`.
 
-`await manager.recommend_concurrency(requirements, min_concurrency=..., max_concurrency=...)`
+`await manager.recommend_concurrency(ConcurrencyRecommendationRequest(requirements=requirements, ...))`
 returns a bounded `recommended_limit` with its limiting resource, reason, and
 confidence. Use it to size a `ThreadPoolExecutor`; there is no separate worker API.
-`async with manager.adaptive_concurrency(requirements, ...) as controller` yields a
-controller whose `slot()` holds a permit and a lease, and whose
-`run_sync(executor, fn, *args)` releases capacity only after the callable finishes.
+`manager.adaptive_concurrency(AdaptiveConcurrencyRequest(requirements=requirements, ...))` returns a
+controller. Enter it as an async context to start periodic adjustment and ensure cleanup.
+Its `slot()` holds a permit and a lease, and its
+`run_sync(SyncCall(executor=executor, function=fn, args=args))` releases capacity
+only after the callable finishes.
 Limits drop immediately, rise slowly, hold while capacity is unknown, and never
-cancel admitted work. `signal_overload()` halves the limit after external
-feedback such as timeouts or HTTP 429. Inspect `controller.state` for the limit,
+cancel admitted work. `signal_overload()` halves the limit after local resource
+overload. Use a separate remote controller for HTTP 429 and remote timeouts. Inspect `controller.state` for the limit,
 counts, reason, and bounded history.
 
 `reserve`, `renew`, `reservation`, and `release` operate on standalone leases.

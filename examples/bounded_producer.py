@@ -2,7 +2,13 @@
 
 import anyio
 
-from resourcera import ResourceConfig, ResourceManager
+from resourcera import (
+    AdmissionRejectedError,
+    AdmissionRequest,
+    ResourceConfig,
+    ResourceManager,
+    WorkloadRequirements,
+)
 
 
 async def main() -> None:
@@ -13,9 +19,18 @@ async def main() -> None:
         async def worker(items: anyio.abc.ObjectReceiveStream[int]) -> None:
             async with items:
                 async for item in items:
-                    async with manager.admission({"memory": "1MiB"}, wait=True):
-                        await anyio.sleep(0.01)
-                        print(f"processed {item}")
+                    try:
+                        async with manager.admission(
+                            AdmissionRequest(
+                                requirements=WorkloadRequirements(memory="1MiB"),
+                                wait=True,
+                                wait_timeout_seconds=1,
+                            )
+                        ):
+                            await anyio.lowlevel.checkpoint()
+                            print(f"processed {item}")
+                    except AdmissionRejectedError as error:
+                        print(f"rejected {item}: {error.decision.reason}")
 
         async with anyio.create_task_group() as tasks:
             for _ in range(2):

@@ -25,12 +25,18 @@ def main() -> None:
         wheel = set(archive.namelist())
     with tarfile.open(args.sdist, "r:gz") as archive:
         source = {name.partition("/")[2] for name in archive.getnames() if "/" in name}
-    expected_wheel = {"resourcera/__init__.py", "resourcera/manager.py", "resourcera/py.typed"}
+    expected_wheel = {
+        "resourcera/__init__.py",
+        "resourcera/manager.py",
+        "resourcera/requests.py",
+        "resourcera/py.typed",
+    }
     expected_source = {
         "pyproject.toml",
         "uv.lock",
         "src/resourcera/__init__.py",
         "docs/index.md",
+        "docs/getting-started/migration.md",
         "docs/assets/logo.svg",
         "docs/stylesheets/extra.css",
         "docs/architecture/diagrams.md",

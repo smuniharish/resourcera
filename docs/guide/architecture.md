@@ -14,7 +14,7 @@ scope does not make host disk/network counters per-process. Local snapshots may 
 limited by containers, permissions, and device visibility.
 
 The default inventory state store is in-memory. A caller may provide a
-refresh-engine `StateStore` through `ResourceManager(inventory_store=...)` for a
+refresh-engine `StateStore` through `ResourceConfig(inventory_store=...)` for a
 compatible durable implementation; it must work on an asyncio event loop, including
 when the caller uses Trio. RESOURCERA does not ship a durable inventory store.
 Reservations use a separate, optional SQLite store.

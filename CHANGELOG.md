@@ -2,6 +2,27 @@
 
 ## Unreleased (0.4.0)
 
+- **Breaking:** manager configuration now uses only `ResourceConfig`, and
+  admission, reservation, concurrency, remote feedback and executor calls use
+  focused input objects. Capacity requires `WorkloadRequirements` rather than a
+  mapping. See the [migration guide](docs/getting-started/migration.md).
+- `adaptive_concurrency()` returns the controller itself, which owns its async
+  context and adjustment task, rather than a separate context wrapper.
+- Validate updates made by `model_copy` on configuration and request models;
+  returned leases and controller state isolate their nested dictionaries.
+- Bind a started manager's operations to its starting event loop, and marshal
+  shutdown from other event loops while its owner is alive. Recheck cancellation
+  and shutdown before delivering a copied lease.
+- Synchronize duplicate lease delivery with release and loss without retaining
+  per-attempt collections. If compensation fails, an undelivered lease is not
+  renewed and can expire safely.
+- Reject invalid lease identifiers during inspection, renewal, and release.
+- Reject byte strings for textual request and configuration fields instead of
+  silently decoding them, and reject non-integer numeric byte counts.
+- Avoid starting provider workers after cancellation, and reap them when
+  cancellation races process startup or child exit.
+- Run executor submissions off the event loop and retain their slots through
+  cancellation until any submitted work has finished.
 - Refresh runtime, optional, development, documentation, build, and transitive
   dependencies to current compatible stable releases.
 - Distinguish omitted admission timeouts (configured default) from an explicit

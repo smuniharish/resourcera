@@ -4,24 +4,36 @@ import time
 
 import anyio
 
-from resourcera import RemoteConcurrencyController, ResourceManager
+from resourcera import (
+    RemoteConcurrencyConfig,
+    RemoteConcurrencyController,
+    RemoteOverloadFeedback,
+    RemoteSuccessFeedback,
+    ResourceManager,
+)
 
 
 async def main() -> None:
     async with (
         ResourceManager() as manager,
-        manager.remote_concurrency("gateway-a", initial_concurrency=2, max_concurrency=8) as first,
-        manager.remote_concurrency("gateway-b", initial_concurrency=2, max_concurrency=8) as second,
+        manager.remote_concurrency(
+            RemoteConcurrencyConfig(key="gateway-a", initial_concurrency=2, max_concurrency=8)
+        ) as first,
+        manager.remote_concurrency(
+            RemoteConcurrencyConfig(key="gateway-b", initial_concurrency=2, max_concurrency=8)
+        ) as second,
     ):
 
         async def call(controller: RemoteConcurrencyController, index: int) -> None:
             async with controller.slot():
                 started = time.monotonic()
-                await anyio.sleep(0.01)
+                await anyio.lowlevel.checkpoint()
                 if controller.key == "gateway-a" and index == 0:
-                    controller.report_overload(status_code=429)
+                    controller.report_overload(RemoteOverloadFeedback(status_code=429))
                 else:
-                    controller.report_success(latency_seconds=time.monotonic() - started)
+                    controller.report_success(
+                        RemoteSuccessFeedback(latency_seconds=time.monotonic() - started)
+                    )
 
         async with anyio.create_task_group() as tasks:
             for index in range(8):
