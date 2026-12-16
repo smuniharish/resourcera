@@ -23,6 +23,7 @@ from resourcera.exceptions import (
 )
 from resourcera.models import (
     AdmissionDecision,
+    AdmissionReasonCode,
     CapacityResult,
     ConcurrencyAdjustment,
     ConcurrencyRecommendation,
@@ -494,7 +495,13 @@ class ConcurrencyController:
         self._set_limit(limit, f"Decreased multiplicatively: {reason}", self._recommendation)
         self._last_change = self._clock()
 
-    def _rejection(self, reason: str, *, timed_out: bool = False) -> AdmissionRejectedError:
+    def _rejection(
+        self,
+        reason: str,
+        *,
+        reason_code: AdmissionReasonCode,
+        timed_out: bool = False,
+    ) -> AdmissionRejectedError:
         if self._recommendation is None:
             raise ManagerStateError("the concurrency controller was not started")
         return AdmissionRejectedError(
@@ -504,6 +511,7 @@ class ConcurrencyController:
                 capacity=self._recommendation.capacity.model_copy(deep=True),
                 policy=_POLICY,
                 reason=reason,
+                reason_code=reason_code,
             ),
             timed_out=timed_out,
         )
@@ -519,7 +527,10 @@ class ConcurrencyController:
             pass
         if len(self._waiting) >= self._max_waiters:
             self._rejected_count += 1
-            raise self._rejection("The controller's bounded waiter queue is full.")
+            raise self._rejection(
+                "The controller's bounded waiter queue is full.",
+                reason_code=AdmissionReasonCode.QUEUE_FULL,
+            )
         scope = anyio.CancelScope()
         self._waiting[scope] = time.monotonic()
         try:
@@ -533,7 +544,9 @@ class ConcurrencyController:
                         self._rejected_count += 1
                         self._timeout_count += 1
                         raise self._rejection(
-                            "Waiting for a concurrency slot timed out.", timed_out=True
+                            "Waiting for a concurrency slot timed out.",
+                            reason_code=AdmissionReasonCode.WAIT_TIMEOUT,
+                            timed_out=True,
                         )
         except anyio.get_cancelled_exc_class():
             self._cancelled_waiter_count += 1

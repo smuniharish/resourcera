@@ -6,6 +6,7 @@ import psutil
 import pytest
 
 from resourcera import (
+    AdmissionReasonCode,
     AdmissionRejectedError,
     DeviceReading,
     OverheadBudgetError,
@@ -207,12 +208,13 @@ async def test_suspended_policy_stales_accelerators_and_rejects_new_work() -> No
         snapshot = await manager.snapshot()
         assert snapshot.accelerators[0].memory_total_bytes.status is MetricStatus.STALE
         assert DeviceStatus.PARTIAL_TELEMETRY in snapshot.accelerators[0].statuses
-        with pytest.raises(AdmissionRejectedError, match="self-overhead"):
+        with pytest.raises(AdmissionRejectedError, match="self-overhead") as rejected:
             await manager.reserve(
                 ReservationRequest(
                     requirements=WorkloadRequirements.model_validate({"memory": "1MB"})
                 )
             )
+        assert rejected.value.decision.reason_code is AdmissionReasonCode.OVERHEAD_POLICY
 
 
 @pytest.mark.anyio

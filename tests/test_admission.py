@@ -18,6 +18,7 @@ from hypothesis import settings as settings_hypothesis
 from hypothesis import strategies as st
 
 from resourcera import (
+    AdmissionReasonCode,
     AdmissionRejectedError,
     AdmissionRequest,
     AdmissionState,
@@ -32,7 +33,7 @@ from resourcera import (
 from resourcera.admission import AdmissionCoordinator, _Owned, _Waiter
 from resourcera.coordination import ReservationStore
 from resourcera.metrics import SampleClock, metric
-from resourcera.models import LimitState, ResourceSnapshot, Scope
+from resourcera.models import LimitState, MetricStatus, ResourceSnapshot, Scope
 
 
 @pytest.fixture(params=["asyncio", "trio"])
@@ -89,6 +90,10 @@ async def test_reservations_consume_capacity_and_are_idempotent(snapshot: Resour
             )
         assert not rejected.value.decision.accepted
         assert rejected.value.decision.capacity.limiting_resource in {"cpu", "memory"}
+        assert rejected.value.decision.reason_code in {
+            AdmissionReasonCode.CPU_CAPACITY,
+            AdmissionReasonCode.MEMORY_CAPACITY,
+        }
         await manager.release(first)
         await manager.release(first)
         third = await manager.reserve(
@@ -96,6 +101,73 @@ async def test_reservations_consume_capacity_and_are_idempotent(snapshot: Resour
         )
         await manager.release(second)
         await manager.release(third)
+    finally:
+        await manager.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("limit_kind", ["host", "cgroup"])
+async def test_impossible_memory_request_is_rejected_before_indefinite_queueing(
+    snapshot: ResourceSnapshot, limit_kind: str
+) -> None:
+    memory = snapshot.memory
+    total = metric(8_000_000_000, "bytes", "test", Scope.MACHINE, SampleClock.now(), 60)
+    memory = memory.model_copy(update={"total_bytes": total})
+    if limit_kind == "host":
+        limit = memory.total_bytes.value
+        memory = memory.model_copy(update={"cgroup_limit_state": LimitState.UNLIMITED})
+    else:
+        limit = memory.cgroup_limit_bytes.value
+    assert limit is not None
+    manager = await start_manager(snapshot.model_copy(update={"memory": memory}), settings())
+    try:
+        with (
+            anyio.fail_after(2),
+            patch.object(ReservationStore, "capacity", side_effect=AssertionError("store read")),
+            pytest.raises(AdmissionRejectedError) as rejected,
+        ):
+            await manager.reserve(
+                ReservationRequest(
+                    requirements=WorkloadRequirements(memory=limit + 1),
+                    wait=True,
+                    wait_timeout_seconds=None,
+                )
+            )
+        assert rejected.value.decision.reason_code is AdmissionReasonCode.IMPOSSIBLE_MEMORY
+        assert rejected.value.decision.capacity.limiting_resource == "memory"
+        assert not rejected.value.timed_out
+        assert (await manager.admission_state()).completed_wait_count == 0
+    finally:
+        await manager.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stale_limit", [False, True])
+async def test_temporary_or_stale_memory_limits_are_not_classified_as_impossible(
+    snapshot: ResourceSnapshot, stale_limit: bool
+) -> None:
+    clock = SampleClock.now()
+    zero_available = metric(0, "bytes", "test", Scope.MACHINE, clock, 60)
+    limit = metric(1, "bytes", "test", Scope.MACHINE, clock, 60, status=MetricStatus.STALE)
+    memory = snapshot.memory.model_copy(
+        update={
+            "available_bytes": zero_available,
+            "cgroup_available_bytes": zero_available,
+            "cgroup_limit_bytes": limit if stale_limit else snapshot.memory.cgroup_limit_bytes,
+        }
+    )
+    manager = await start_manager(snapshot.model_copy(update={"memory": memory}), settings())
+    try:
+        with pytest.raises(AdmissionRejectedError) as rejected:
+            await manager.reserve(
+                ReservationRequest(
+                    requirements=WorkloadRequirements(memory="1MiB"),
+                    wait=True,
+                    wait_timeout_seconds=0.05,
+                )
+            )
+        assert rejected.value.timed_out
+        assert rejected.value.decision.reason_code is AdmissionReasonCode.WAIT_TIMEOUT
     finally:
         await manager.close()
 
@@ -303,19 +375,21 @@ async def test_waiters_are_bounded_and_prioritized(snapshot: ResourceSnapshot) -
             assert state.priority_distribution == ((10, 1), (1, 1))
             assert state.oldest_wait_seconds is not None
             assert state.active_reservations == 1
-            with pytest.raises(AdmissionRejectedError, match="queue is full"):
+            with pytest.raises(AdmissionRejectedError, match="queue is full") as queue_full:
                 await manager.reserve(
                     ReservationRequest(
                         requirements=WorkloadRequirements.model_validate({"memory": "1GB"}),
                         wait=True,
                     )
                 )
-            with pytest.raises(AdmissionRejectedError, match="queued"):
+            assert queue_full.value.decision.reason_code is AdmissionReasonCode.QUEUE_FULL
+            with pytest.raises(AdmissionRejectedError, match="queued") as queued:
                 await manager.reserve(
                     ReservationRequest(
                         requirements=WorkloadRequirements.model_validate({"memory": "1GB"})
                     )
                 )
+            assert queued.value.decision.reason_code is AdmissionReasonCode.QUEUE_PRIORITY
             # Windows Python 3.12 monotonic ticks are ~15.6 ms; let the clock advance
             # past both enqueue times so the recorded wait is observable.
             queued_at = time.monotonic()
@@ -581,6 +655,7 @@ async def test_wait_timeout_and_external_cancellation_cleanup(snapshot: Resource
                     wait_timeout_seconds=0.15,
                 )
             )
+        assert rejected.value.decision.reason_code is AdmissionReasonCode.WAIT_TIMEOUT
         assert rejected.value.decision.capacity.max_concurrency == 0
         assert rejected.value.timed_out
         state = await manager.admission_state()
@@ -1455,7 +1530,9 @@ async def test_sqlite_contention_does_not_block_event_loop(
     snapshot: ResourceSnapshot, tmp_path
 ) -> None:
     path = tmp_path / "coordination.sqlite"
-    manager = await start_manager(snapshot, settings(coordination_database=path))
+    manager = await start_manager(
+        snapshot, settings(coordination_database=path, sqlite_busy_timeout_seconds=0.25)
+    )
     connection = sqlite3.connect(path, isolation_level=None)
     ticked = anyio.Event()
     try:

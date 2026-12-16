@@ -22,6 +22,7 @@ from resourcera.config import ResourceConfig
 from resourcera.exceptions import ReservationError
 from resourcera.models import (
     AdmissionDecision,
+    AdmissionReasonCode,
     CapacityResult,
     ResourceLease,
     ResourceSnapshot,
@@ -131,16 +132,33 @@ def _decision(
     accepted = capacity.max_concurrency is not None and capacity.max_concurrency > 0
     if capacity.max_concurrency is None:
         reason = f"Required {capacity.limiting_resource} capacity is unknown or stale."
+        reason_code = AdmissionReasonCode.CAPACITY_UNKNOWN
     elif not accepted:
         reason = f"Insufficient {capacity.limiting_resource} capacity."
+        reason_codes = {
+            "cpu": AdmissionReasonCode.CPU_CAPACITY,
+            "memory": AdmissionReasonCode.MEMORY_CAPACITY,
+            "disk_read": AdmissionReasonCode.DISK_READ_CAPACITY,
+            "disk_write": AdmissionReasonCode.DISK_WRITE_CAPACITY,
+            "network": AdmissionReasonCode.NETWORK_CAPACITY,
+            "accelerators": AdmissionReasonCode.ACCELERATOR_CAPACITY,
+            "max_concurrency": AdmissionReasonCode.CONCURRENCY_LIMIT,
+        }
+        reason_code = (
+            reason_codes.get(capacity.limiting_resource, AdmissionReasonCode.RESOURCE_CAPACITY)
+            if capacity.limiting_resource is not None
+            else AdmissionReasonCode.RESOURCE_CAPACITY
+        )
     else:
         reason = "Fresh required resources and a concurrency slot are available."
+        reason_code = AdmissionReasonCode.ADMITTED
     return AdmissionDecision(
         accepted=accepted,
         requirements=requirements,
         capacity=capacity,
         policy=policy,
         reason=reason,
+        reason_code=reason_code,
         lease_id=lease_id if accepted else None,
     )
 
@@ -232,7 +250,11 @@ class ReservationStore:
             raise ReservationError("SQLite reservation store has not been initialized")
         connection: sqlite3.Connection | None = None
         try:
-            connection = sqlite3.connect(self.path, timeout=0.25, isolation_level=None)
+            connection = sqlite3.connect(
+                self.path,
+                timeout=self.config.sqlite_busy_timeout_seconds,
+                isolation_level=None,
+            )
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS resourcera_meta "
@@ -286,7 +308,11 @@ class ReservationStore:
                     (
                         lease_id,
                         record.lease.expires_monotonic,
-                        record.lease.model_dump_json(exclude_computed_fields=True),
+                        record.lease.model_dump_json(
+                            exclude_computed_fields=True,
+                            # Stored decisions are always admitted; preserve the v1 payload.
+                            exclude={"decision": {"reason_code"}},
+                        ),
                         record.policy,
                     ),
                 )

@@ -6,7 +6,12 @@ margin, policy, reason, and lease ID. Insufficient or unknown capacity raises
 `AdmissionRejectedError`, whose `decision` explains the rejection.
 
 ```python
-from resourcera import AdmissionRejectedError, AdmissionRequest, WorkloadRequirements
+from resourcera import (
+    AdmissionReasonCode,
+    AdmissionRejectedError,
+    AdmissionRequest,
+    WorkloadRequirements,
+)
 
 try:
     async with manager.admission(
@@ -19,7 +24,22 @@ try:
         await do_work()
 except AdmissionRejectedError as error:
     print(error.decision.reason)
+    if error.decision.reason_code is AdmissionReasonCode.OVERHEAD_POLICY:
+        print("Retry after sampler overhead recovers")
 ```
+
+`decision.reason_code` is an `AdmissionReasonCode` enum for programmatic
+handling. It distinguishes admitted decisions, unknown capacity, CPU, memory,
+disk, network, and accelerator limits, the application concurrency ceiling,
+strict overhead suspension, queue limits, wait timeouts, and memory requests
+that exceed a known hard limit. Use the code rather than parsing the
+human-readable `reason`.
+
+A memory request larger than known host RAM or a known finite cgroup memory
+limit is rejected immediately, before it joins the admission queue—even when
+the request asked to wait indefinitely. This check uses only fresh, reliable
+hard limits; it does not treat low current availability or unknown telemetry as
+proof that a request can never fit.
 
 Without `wait=True`, rejection is immediate apart from bounded local-store
 contention. With waiting enabled, omitting `wait_timeout_seconds` uses

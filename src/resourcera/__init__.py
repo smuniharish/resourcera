@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from resourcera.models import (
         AcceleratorDevice,
         AdmissionDecision,
+        AdmissionReasonCode,
         AdmissionState,
         AdmissionWaiterState,
         CapacityResult,
@@ -60,6 +61,7 @@ _EXPORTS = {
     "AcceleratorDevice": "models",
     "AdaptiveConcurrencyRequest": "requests",
     "AdmissionDecision": "models",
+    "AdmissionReasonCode": "models",
     "AdmissionRequest": "requests",
     "AdmissionState": "models",
     "AdmissionWaiterState": "models",
@@ -106,6 +108,7 @@ __all__ = [
     "AcceleratorDevice",
     "AdaptiveConcurrencyRequest",
     "AdmissionDecision",
+    "AdmissionReasonCode",
     "AdmissionRejectedError",
     "AdmissionRequest",
     "AdmissionState",

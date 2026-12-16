@@ -14,14 +14,18 @@ from uuid import uuid4
 
 import anyio
 
+from resourcera.capacity import estimate_capacity
 from resourcera.config import ResourceConfig
 from resourcera.coordination import ReservationStore
 from resourcera.exceptions import AdmissionRejectedError, ManagerStateError, ReservationError
 from resourcera.models import (
     AdmissionDecision,
+    AdmissionReasonCode,
     AdmissionState,
     AdmissionWaiterState,
     CapacityResult,
+    LimitState,
+    MetricStatus,
     ResourceLease,
     ResourceSnapshot,
     WorkloadRequirements,
@@ -368,7 +372,12 @@ class AdmissionCoordinator:
             overtaken.bypassed += 1
         self._waiters.insert(position, waiter)
 
-    async def _rejected(self, requirements: WorkloadRequirements, reason: str) -> AdmissionDecision:
+    async def _rejected(
+        self,
+        requirements: WorkloadRequirements,
+        reason: str,
+        reason_code: AdmissionReasonCode,
+    ) -> AdmissionDecision:
         capacity = await self.capacity(requirements)
         return AdmissionDecision(
             accepted=False,
@@ -376,6 +385,51 @@ class AdmissionCoordinator:
             capacity=capacity,
             policy=self._store.policy_name,
             reason=reason,
+            reason_code=reason_code,
+        )
+
+    def _impossible_memory_decision(
+        self, snapshot: ResourceSnapshot, requirements: WorkloadRequirements
+    ) -> AdmissionDecision | None:
+        requested = requirements.memory
+        if requested is None:
+            return None
+        now = time.monotonic()
+        limits: list[int] = []
+        total = snapshot.memory.total_bytes
+        if (
+            total.status_at(now) is MetricStatus.AVAILABLE
+            and total.value is not None
+            and total.value >= 0
+        ):
+            limits.append(total.value)
+        cgroup_limit = snapshot.memory.cgroup_limit_bytes
+        if (
+            snapshot.memory.cgroup_limit_state is LimitState.FINITE
+            and cgroup_limit.status_at(now) is MetricStatus.AVAILABLE
+            and cgroup_limit.value is not None
+            and cgroup_limit.value >= 0
+        ):
+            limits.append(cgroup_limit.value)
+        if not limits or requested <= (ceiling := min(limits)):
+            return None
+        capacity = estimate_capacity(snapshot, self.config, now=now)
+        return AdmissionDecision(
+            accepted=False,
+            requirements=requirements,
+            capacity=capacity.model_copy(
+                update={
+                    "max_concurrency": 0,
+                    "limiting_resource": "memory",
+                    "assumptions": (
+                        *capacity.assumptions,
+                        "The hard memory ceiling rules out admission without checking claims.",
+                    ),
+                }
+            ),
+            policy=self._store.policy_name,
+            reason=f"Requested memory exceeds the known hard memory limit ({ceiling} bytes).",
+            reason_code=AdmissionReasonCode.IMPOSSIBLE_MEMORY,
         )
 
     async def _attempt(
@@ -402,10 +456,16 @@ class AdmissionCoordinator:
                 raise ReservationError("lease ID is already in use with different requirements")
             delivery.register(owned)
             return owned.lease.decision, owned.lease
+        snapshot = self._snapshot()
+        impossible = self._impossible_memory_decision(snapshot, requirements)
+        if impossible is not None:
+            raise AdmissionRejectedError(impossible)
         if not self._allow_admission():
             return (
                 await self._rejected(
-                    requirements, "Admission is suspended by the strict self-overhead policy."
+                    requirements,
+                    "Admission is suspended by the strict self-overhead policy.",
+                    AdmissionReasonCode.OVERHEAD_POLICY,
                 ),
                 None,
             )
@@ -416,12 +476,13 @@ class AdmissionCoordinator:
         except anyio.WouldBlock:
             return (
                 await self._rejected(
-                    requirements, "The configured application concurrency ceiling is reached."
+                    requirements,
+                    "The configured application concurrency ceiling is reached.",
+                    AdmissionReasonCode.CONCURRENCY_LIMIT,
                 ),
                 None,
             )
         try:
-            snapshot = self._snapshot()
             with anyio.CancelScope(shield=True):
                 decision, lease, _created = await self._call(
                     lambda: self._store.acquire(snapshot, requirements, self._owner, lease_id)
@@ -459,12 +520,24 @@ class AdmissionCoordinator:
         decision: AdmissionDecision | None = None
         timed_out = False
         try:
+            if self._closing:
+                raise ManagerStateError("the resource manager is closing")
             if wait:
-                if self._closing:
-                    raise ManagerStateError("the resource manager is closing")
+                if (
+                    requirements.memory is not None
+                    and lease_id not in self._owned
+                    and lease_id not in self._lost
+                ):
+                    impossible = self._impossible_memory_decision(self._snapshot(), requirements)
+                    if impossible is not None:
+                        raise AdmissionRejectedError(impossible)
                 if len(self._waiters) >= self.config.max_waiters:
                     raise AdmissionRejectedError(
-                        await self._rejected(requirements, "The bounded admission queue is full.")
+                        await self._rejected(
+                            requirements,
+                            "The bounded admission queue is full.",
+                            AdmissionReasonCode.QUEUE_FULL,
+                        )
                     )
                 self._sequence += 1
                 started = time.monotonic()
@@ -489,16 +562,25 @@ class AdmissionCoordinator:
                     if waiter is not None and deadline is not None and time.monotonic() >= deadline:
                         timed_out = True
                         if decision is None:
-                            decision = await self._rejected(requirements, "Admission timed out.")
+                            decision = await self._rejected(
+                                requirements,
+                                "Admission timed out.",
+                                AdmissionReasonCode.WAIT_TIMEOUT,
+                            )
                         else:
                             decision = decision.model_copy(
-                                update={"reason": f"Admission timed out: {decision.reason}"}
+                                update={
+                                    "reason": f"Admission timed out: {decision.reason}",
+                                    "reason_code": AdmissionReasonCode.WAIT_TIMEOUT,
+                                }
                             )
                         raise AdmissionRejectedError(decision, timed_out=True)
                     is_head = waiter is not None and self._waiters[0] is waiter
                     if waiter is None and self._waiters:
                         decision = await self._rejected(
-                            requirements, "Earlier queued admission requests have priority."
+                            requirements,
+                            "Earlier queued admission requests have priority.",
+                            AdmissionReasonCode.QUEUE_PRIORITY,
                         )
                     elif waiter is None or is_head:
                         decision, lease = await self._attempt(
@@ -518,6 +600,7 @@ class AdmissionCoordinator:
                                         "reason": (
                                             "Admission timed out before the lease was returned."
                                         ),
+                                        "reason_code": AdmissionReasonCode.WAIT_TIMEOUT,
                                     }
                                 )
                                 raise AdmissionRejectedError(decision, timed_out=True)
@@ -534,10 +617,17 @@ class AdmissionCoordinator:
                 if remaining is not None and remaining <= 0:
                     timed_out = True
                     if decision is None:
-                        decision = await self._rejected(requirements, "Admission timed out.")
+                        decision = await self._rejected(
+                            requirements,
+                            "Admission timed out.",
+                            AdmissionReasonCode.WAIT_TIMEOUT,
+                        )
                     else:
                         decision = decision.model_copy(
-                            update={"reason": f"Admission timed out: {decision.reason}"}
+                            update={
+                                "reason": f"Admission timed out: {decision.reason}",
+                                "reason_code": AdmissionReasonCode.WAIT_TIMEOUT,
+                            }
                         )
                     raise AdmissionRejectedError(decision, timed_out=True)
                 if waiter is None:

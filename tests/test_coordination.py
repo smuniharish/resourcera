@@ -5,11 +5,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import pytest
 
 from resourcera import (
+    AdmissionReasonCode,
     DeviceReading,
     DeviceStatus,
     ReservationError,
@@ -51,11 +53,12 @@ def _crash_child(config_json, snapshot_json, channel):
     os._exit(23)
 
 
-def config_for(path: Path, *, duration: float = 3) -> ResourceConfig:
+def config_for(path: Path, *, duration: float = 3, busy_timeout: float = 5) -> ResourceConfig:
     return ResourceConfig(
         coordination_database=path,
         max_concurrency=1,
         lease_duration_seconds=duration,
+        sqlite_busy_timeout_seconds=busy_timeout,
     )
 
 
@@ -113,7 +116,7 @@ def test_sqlite_lock_failure_preserves_existing_lease(
     snapshot: ResourceSnapshot, tmp_path: Path
 ) -> None:
     path = tmp_path / "locked.sqlite"
-    store = ReservationStore(config_for(path))
+    store = ReservationStore(config_for(path, busy_timeout=0.05))
     store.initialize()
     request = WorkloadRequirements(memory="100MB")
     decision, lease, _ = store.acquire(snapshot, request, "owner", "lease")
@@ -127,6 +130,45 @@ def test_sqlite_lock_failure_preserves_existing_lease(
         assert store.capacity(snapshot, request).max_concurrency == 0
     finally:
         store.release("owner", ("lease",))
+
+
+def test_sqlite_busy_timeout_waits_for_a_released_lock(
+    snapshot: ResourceSnapshot, tmp_path: Path
+) -> None:
+    path = tmp_path / "busy-timeout.sqlite"
+    store = ReservationStore(ResourceConfig(coordination_database=path))
+    store.initialize()
+    request = WorkloadRequirements(memory="100MB")
+    started = Event()
+
+    def acquire():
+        started.set()
+        return store.acquire(snapshot, request, "owner", "lease")
+
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute("BEGIN EXCLUSIVE")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(acquire)
+            try:
+                assert started.wait(2)
+                # Keep the lock held past the old 250 ms timeout.
+                with pytest.raises(TimeoutError):
+                    future.result(timeout=0.4)
+            finally:
+                connection.execute("ROLLBACK")
+            decision, lease, created = future.result(timeout=2)
+    assert decision.accepted and lease is not None and created
+    try:
+        with closing(sqlite3.connect(path)) as connection:
+            row = connection.execute(
+                "SELECT json_type(lease, '$.decision.reason_code') FROM resourcera_leases"
+            ).fetchone()
+        assert row == (None,)
+        restored, _, created = store.acquire(snapshot, request, "owner", lease.id)
+        assert not created
+        assert restored.reason_code is AdmissionReasonCode.ADMITTED
+    finally:
+        store.release("owner", (lease.id,))
 
 
 def test_accelerator_uuid_prevents_duplicate_devices_and_alias_reuse(

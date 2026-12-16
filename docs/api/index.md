@@ -52,6 +52,8 @@ installed distribution version.
 
 ::: resourcera.models.AdmissionDecision
 
+::: resourcera.models.AdmissionReasonCode
+
 ::: resourcera.models.AdmissionState
 ::: resourcera.models.AdmissionWaiterState
 

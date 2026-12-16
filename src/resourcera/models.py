@@ -61,6 +61,27 @@ class LimitState(StrEnum):
     NOT_APPLICABLE = "not_applicable"
 
 
+class AdmissionReasonCode(StrEnum):
+    """Stable machine-readable explanation for an admission decision."""
+
+    ADMITTED = "admitted"
+    UNSPECIFIED = "unspecified"
+    CAPACITY_UNKNOWN = "capacity_unknown"
+    RESOURCE_CAPACITY = "resource_capacity"
+    CPU_CAPACITY = "cpu_capacity"
+    MEMORY_CAPACITY = "memory_capacity"
+    DISK_READ_CAPACITY = "disk_read_capacity"
+    DISK_WRITE_CAPACITY = "disk_write_capacity"
+    NETWORK_CAPACITY = "network_capacity"
+    ACCELERATOR_CAPACITY = "accelerator_capacity"
+    CONCURRENCY_LIMIT = "concurrency_limit"
+    OVERHEAD_POLICY = "overhead_policy"
+    QUEUE_FULL = "queue_full"
+    QUEUE_PRIORITY = "queue_priority"
+    WAIT_TIMEOUT = "wait_timeout"
+    IMPOSSIBLE_MEMORY = "impossible_memory"
+
+
 class FrozenModel(BaseModel):
     """Base for public records with immutable attributes."""
 
@@ -400,6 +421,13 @@ class AdmissionDecision(FrozenModel):
     capacity: CapacityResult
     policy: str
     reason: str
+    reason_code: AdmissionReasonCode = Field(
+        default_factory=lambda data: (
+            AdmissionReasonCode.ADMITTED
+            if data.get("accepted") is True
+            else AdmissionReasonCode.UNSPECIFIED
+        )
+    )
     lease_id: str | None = None
 
 

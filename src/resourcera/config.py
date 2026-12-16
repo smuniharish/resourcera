@@ -51,6 +51,8 @@ class ResourceConfig(_InputModel):
     concurrency_history_size: int = Field(default=32, ge=1, le=1024, strict=True)
     lease_duration_seconds: float = Field(default=30.0, ge=0.3, strict=True)
     coordination_database: Path | None = None
+    # SQLite accepts a signed C int in milliseconds.
+    sqlite_busy_timeout_seconds: float = Field(default=5.0, ge=0, le=2_147_483, strict=True)
     accelerator_providers: tuple[Annotated[str, Field(strict=True)], ...] = Field(
         default=(), max_length=8
     )

@@ -50,8 +50,12 @@ the strict overhead policy then slows sampling. Other durations, such as
 positive.
 
 Set `coordination_database` to an **absolute local file path** to enable
-cooperating-process SQLite leases. Disk read/write and combined network capacity
-must be configured explicitly before those throughput requirements can be admitted.
+cooperating-process SQLite leases. `sqlite_busy_timeout_seconds` (default 5)
+sets how long SQLite's busy handler retries a lock before the operation fails.
+Set it to `0` to fail without waiting. This is not an admission wait deadline:
+a transaction already waiting on SQLite may continue past the admission deadline
+before its outcome is known. Disk read/write and combined network capacity must
+be configured explicitly before those throughput requirements can be admitted.
 
 Adaptive concurrency controllers re-evaluate capacity every
 `concurrency_adjustment_interval_seconds` (default 2). Each increase adds

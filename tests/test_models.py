@@ -79,6 +79,14 @@ def test_config_rejects_unbounded_or_unknown_values() -> None:
         ResourceConfig.model_validate({"undeclared_setting": True})
 
 
+def test_sqlite_busy_timeout_is_finite_and_configurable() -> None:
+    assert ResourceConfig().sqlite_busy_timeout_seconds == 5
+    assert ResourceConfig(sqlite_busy_timeout_seconds=0).sqlite_busy_timeout_seconds == 0
+    for value in (-1, float("nan"), float("inf"), -float("inf"), 1e100):
+        with pytest.raises(ValidationError):
+            ResourceConfig.model_validate({"sqlite_busy_timeout_seconds": value})
+
+
 INTERVAL_MINIMUMS = {
     "cpu_memory_interval_seconds": 0.05,
     "disk_network_interval_seconds": 0.05,
