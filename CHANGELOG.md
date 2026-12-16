@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.5.0)
+## Unreleased (0.5.1)
 
 - Separate provider JSON from diagnostic output, enforce independent IPC
   limits, and preserve provider failure isolation during cancellation.
@@ -12,6 +12,9 @@
 - Give SQLite coordination a configurable 5-second busy timeout, reject
   requests that exceed known hard memory limits before queueing, and expose
   stable typed admission reason codes.
+
+## 0.5.0
+
 - **Breaking:** manager configuration now uses only `ResourceConfig` (optional;
   defaults apply when omitted), and admission, reservation, concurrency, remote
   feedback and executor calls use focused input objects. Capacity takes an

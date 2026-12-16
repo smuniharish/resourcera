@@ -1,7 +1,9 @@
 # Migrating to the single-object API
 
-The 0.5 API changes are breaking. Calls written for 0.4 and earlier releases
-must be updated; legacy signatures and mapping inputs are not retained.
+This guide covers breaking API changes in 0.5.0 and 0.5.1. When upgrading from
+0.5.0, update capacity queries, lease inspection, renewal and release, and local
+and remote feedback calls. Also remove the fixed configuration settings listed
+below. Legacy signatures and mapping inputs are not retained.
 The operation snippets below assume an already-started manager and application
 work functions.
 
