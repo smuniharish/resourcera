@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.5.1)
+## 0.5.1
 
 - Separate provider JSON from diagnostic output, enforce independent IPC
   limits, and preserve provider failure isolation during cancellation.
