@@ -2,6 +2,7 @@
 
 ## Unreleased (0.5.0)
 
+- Require refresh-engine 3.x and use its typed scheduler and shutdown options.
 - **Breaking:** manager configuration now uses only `ResourceConfig` (optional;
   defaults apply when omitted), and admission, reservation, concurrency, remote
   feedback and executor calls use focused input objects. Capacity takes an

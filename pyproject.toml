@@ -31,7 +31,7 @@ dependencies = [
   "psutil>=7.2.2,<8",
   "anyio>=4.16.0,<5",
   "pydantic>=2.14.4,<3",
-  "refresh-engine>=2.0.0,<3",
+  "refresh-engine>=3.0.0,<4",
 ]
 
 [project.optional-dependencies]

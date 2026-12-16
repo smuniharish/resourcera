@@ -1438,15 +1438,15 @@ wheels = [
 
 [[package]]
 name = "refresh-engine"
-version = "2.0.0"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "structlog" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d0/63/2859f6ba9c51e4118d8ea40833a41520397054082a7ea589e14df79bcfc8/refresh_engine-2.0.0.tar.gz", hash = "sha256:7d4d284111447909d4574a69ca1003b0381b97d9d4ce2e1c784cbc03e8e4ee8a", size = 68181, upload-time = "2026-11-30T11:41:51.146Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2d/64/a8d840c701c05f151fe63aeca14d9a7d71c4f6020d289c636d08a8e01c5e/refresh_engine-3.0.0.tar.gz", hash = "sha256:2864115d284d40f3e75d1be802ff02b3bac04de3f56a8b568dc8cc6af24f5c03", size = 72138, upload-time = "2026-12-16T08:47:14.045Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/59/b7/819eada84568bd43f672d0f4087b44c9bcaa546f6cf4385284d18651cea6/refresh_engine-2.0.0-py3-none-any.whl", hash = "sha256:cb2aacd8dc7278c7f0f16679f6498b7f91777c96913df8235347b6b94031e1d2", size = 74923, upload-time = "2026-11-30T11:41:50.008Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/84/7fb464b2524e0d45d352566fa64bf6b5fdcc9d2457660c9bd4df267ed7c6/refresh_engine-3.0.0-py3-none-any.whl", hash = "sha256:a22f9c41965627abf6b7098bf289a593e5818dadd00561b7f2af0465b455fcdb", size = 79122, upload-time = "2026-12-16T08:47:12.327Z" },
 ]
 
 [[package]]
@@ -1536,7 +1536,7 @@ requires-dist = [
     { name = "nvidia-ml-py", marker = "extra == 'nvidia'", specifier = ">=13.615.71,<14" },
     { name = "psutil", specifier = ">=7.2.2,<8" },
     { name = "pydantic", specifier = ">=2.14.4,<3" },
-    { name = "refresh-engine", specifier = ">=2.0.0,<3" },
+    { name = "refresh-engine", specifier = ">=3.0.0,<4" },
 ]
 provides-extras = ["nvidia"]
 

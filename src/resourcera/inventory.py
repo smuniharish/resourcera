@@ -18,11 +18,14 @@ from refresh_engine import (
     RefreshEngine,
     RefreshEngineConfig,
     RefreshMode,
+    RefreshOperationContext,
     RefreshRequest,
     Resource,
     ResourceSnapshot,
     ResourceSource,
+    SchedulerConfig,
     SchedulerState,
+    ShutdownOptions,
     TimeoutConfig,
     TriggerSource,
 )
@@ -144,8 +147,10 @@ class InventoryRefresher:
             )
         )
         self._scheduler = AsyncScheduler(
-            self._scheduled_refresh,
-            interval=config.inventory_interval_seconds,
+            SchedulerConfig(
+                callback=self._scheduled_refresh,
+                interval=config.inventory_interval_seconds,
+            )
         )
 
     @property
@@ -228,13 +233,10 @@ class InventoryRefresher:
 
     async def _apply(
         self,
-        resource: Resource,
-        snapshot: ResourceSnapshot | None,
-        action: PlanAction,
-        request: RefreshRequest,
+        context: RefreshOperationContext,
         /,
     ) -> None:
-        del request
+        resource, snapshot, action = context.resource, context.snapshot, context.action
         if action is PlanAction.DELETE:
             self._entries.pop(resource.resource_id, None)
         elif snapshot is not None:
@@ -242,5 +244,6 @@ class InventoryRefresher:
 
     async def close(self) -> None:
         """Stop the scheduler before closing its engine."""
-        await self._scheduler.stop(cancel=True)
-        await self._engine.close(cancel=True)
+        shutdown = ShutdownOptions(cancel=True)
+        await self._scheduler.stop(shutdown)
+        await self._engine.close(shutdown)
