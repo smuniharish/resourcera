@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from concurrent.futures import Executor
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, IntEnum, StrEnum
 from typing import Annotated, Literal
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
@@ -29,6 +28,11 @@ def _timeout_schema(schema: JsonDict) -> None:
     schema.pop("default", None)
 
 
+type _LeaseId = Annotated[
+    str, Field(strict=True, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
+]
+
+
 class _AdmissionInput(_InputModel):
     requirements: WorkloadRequirements
     wait: bool = Field(default=False, strict=True)
@@ -46,19 +50,26 @@ class AdmissionRequest(_AdmissionInput):
     """
 
 
+class CapacityRequest(_InputModel):
+    """Request general resource headroom or capacity for a specific workload."""
+
+    requirements: WorkloadRequirements | None = None
+
+
 class ReservationRequest(_AdmissionInput):
     """Request an owned logical lease with optional renewal."""
 
-    lease_id: Annotated[str, Field(strict=True)] | None = None
+    lease_id: _LeaseId | None = None
     auto_renew: bool = Field(default=True, strict=True)
 
-    @field_validator("lease_id")
-    @classmethod
-    def validate_lease_id(cls, value: str | None) -> str | None:
-        """Require a bounded, portable reservation identifier."""
-        if value is not None and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", value) is None:
-            raise ValueError("lease_id must contain 1-128 ASCII letters, digits, '.', '_' or '-'")
-        return value
+
+class LeaseReferenceRequest(_InputModel):
+    """Identify an owned lease by its portable ID.
+
+    The ID is 1-128 ASCII letters, digits, periods, underscores, or hyphens.
+    """
+
+    lease_id: _LeaseId
 
 
 class _ConcurrencyInput(_InputModel):
@@ -175,11 +186,41 @@ class RemoteSuccessFeedback(_InputModel):
     remote_queue_wait_seconds: Annotated[float, Field(ge=0, strict=True)] | None = None
 
 
+class OverloadFeedback(_InputModel):
+    """Describe overload observed by a local adaptive controller's application."""
+
+    reason: str = Field(default="The application reported overload.", strict=True)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        """Require a non-blank explanation."""
+        if not value.strip():
+            raise ValueError("reason must not be blank")
+        return value
+
+
+class RemoteOverloadStatus(IntEnum):
+    """HTTP statuses recognized as remote congestion."""
+
+    TOO_MANY_REQUESTS = 429
+    SERVICE_UNAVAILABLE = 503
+
+
+class RemoteOverloadReason(StrEnum):
+    """Application classifications for remote congestion."""
+
+    OVERLOAD = "overload"
+    TIMEOUT = "timeout"
+    CONNECTION_FAILURE = "connection_failure"
+    NETWORK_FAILURE = "network_failure"
+
+
 class RemoteOverloadFeedback(_InputModel):
     """Explicit congestion feedback, optionally including an HTTP Retry-After value."""
 
-    status_code: Literal[429, 503] | None = None
-    reason: Literal["overload", "timeout", "connection_failure", "network_failure"] = "overload"
+    status_code: RemoteOverloadStatus | None = None
+    reason: RemoteOverloadReason = RemoteOverloadReason.OVERLOAD
     retry_after: Annotated[str, Field(strict=True)] | None = None
 
     @field_validator("status_code", mode="before")
@@ -189,6 +230,26 @@ class RemoteOverloadFeedback(_InputModel):
         if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
             raise ValueError("status_code must be an integer")
         return value
+
+
+class FailureKind(StrEnum):
+    """Remote failure classifications that do not imply congestion."""
+
+    AUTHENTICATION = "authentication"
+    INVALID_REQUEST = "invalid_request"
+    APPLICATION_ERROR = "application_error"
+
+
+class FailureFeedback(_InputModel):
+    """Record a remote request failure that is not classified as congestion."""
+
+    kind: FailureKind
+
+
+class CapacityFeedback(_InputModel):
+    """Set a remote endpoint ceiling, or clear it by explicitly passing ``None``."""
+
+    capacity: int | None = Field(ge=1, strict=True)
 
 
 @dataclass(frozen=True, slots=True)

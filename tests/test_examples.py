@@ -39,10 +39,13 @@ def test_examples_finish_when_admission_is_unavailable(name: str) -> None:
     source = """
 import runpy
 import sys
+from resourcera import AdmissionReasonCode
 from resourcera.admission import AdmissionCoordinator
 
 async def unavailable(self, requirements, *args):
-    return await self._rejected(requirements, "Unavailable for this test"), None
+    return await self._rejected(
+        requirements, "Unavailable for this test", AdmissionReasonCode.RESOURCE_CAPACITY
+    ), None
 
 AdmissionCoordinator._attempt = unavailable
 runpy.run_path(sys.argv[1], run_name="__main__")
@@ -57,6 +60,7 @@ runpy.run_path(sys.argv[1], run_name="__main__")
     )
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     assert "rejected" in result.stdout.lower(), result.stdout
+    assert "ExceptionGroup" not in result.stderr, result.stderr
 
 
 @pytest.mark.examples
@@ -112,7 +116,7 @@ def blocking_function(value):
 
 async def main():
     async with manager:
-        await manager.capacity(requirements)
+        await manager.capacity(CapacityRequest(requirements=requirements))
 {indent(snippets[1], "        ")}
 {indent(snippets[2], "        ")}
         assert result == argument

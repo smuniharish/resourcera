@@ -2,6 +2,12 @@
 
 ## Unreleased (0.5.0)
 
+- Separate provider JSON from diagnostic output, enforce independent IPC
+  limits, and preserve provider failure isolation during cancellation.
+- **Breaking:** require explicit request objects for capacity estimates, lease
+  inspection, renewal and release, and typed local and remote feedback. Remove
+  the fixed `overhead_policy` and `sampling` settings; behavior is unchanged.
+  See the [migration guide](docs/getting-started/migration.md).
 - Require refresh-engine 3.x and use its typed scheduler and shutdown options.
 - Give SQLite coordination a configurable 5-second busy timeout, reject
   requests that exceed known hard memory limits before queueing, and expose

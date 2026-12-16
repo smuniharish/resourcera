@@ -30,7 +30,7 @@ from refresh_engine import (
     TriggerSource,
 )
 
-from resourcera._subprocess import run_worker
+from resourcera._subprocess import decode_worker_report, run_worker
 from resourcera.accelerators import PlatformAccelerators, merge_platform
 from resourcera.config import ResourceConfig
 from resourcera.exceptions import ProviderError
@@ -53,10 +53,7 @@ class InventoryReport(BaseModel):
 async def probe_inventory(config: ResourceConfig) -> InventoryReport:
     """Run inventory in a bounded child that can be terminated on timeout."""
     output = await run_worker("resourcera._inventory_worker", config)
-    try:
-        return InventoryReport.model_validate_json(output)
-    except ValidationError as exc:
-        raise ProviderError(f"inventory worker returned an invalid report: {exc}") from exc
+    return decode_worker_report(InventoryReport, output, "inventory worker")
 
 
 class _InventorySource(ResourceSource):
@@ -70,7 +67,6 @@ class _InventorySource(ResourceSource):
         self._on_cost = on_cost
         self._configuration = {
             "scope": config.scope.value,
-            "sampling": config.sampling,
             "cpu_memory_interval_seconds": config.cpu_memory_interval_seconds,
             "disk_network_interval_seconds": config.disk_network_interval_seconds,
             "inventory_interval_seconds": config.inventory_interval_seconds,

@@ -16,7 +16,6 @@ from uuid import UUID
 
 from pydantic import Field, model_validator
 
-from resourcera.exceptions import ProviderError
 from resourcera.metrics import SampleClock, metric
 from resourcera.models import (
     AcceleratorDevice,
@@ -434,25 +433,15 @@ def normalize_device(
 
 async def run_provider(kind: str, argument: str, config: ResourceConfig) -> ProviderReport:
     """Run and validate a vendor or application provider in a bounded child."""
-    from pydantic import ValidationError
-
-    from resourcera._subprocess import run_worker
+    from resourcera._subprocess import decode_worker_report, run_worker
 
     output = await run_worker("resourcera._provider_worker", config, kind, argument)
-    try:
-        return ProviderReport.model_validate_json(output)
-    except ValidationError as exc:
-        raise ProviderError(f"{kind} provider returned an invalid report: {exc}") from exc
+    return decode_worker_report(ProviderReport, output, f"{kind} provider")
 
 
 async def run_platform(config: ResourceConfig) -> PlatformAccelerators:
     """Refresh OS accelerator inventory in a separately terminable process."""
-    from pydantic import ValidationError
-
-    from resourcera._subprocess import run_worker
+    from resourcera._subprocess import decode_worker_report, run_worker
 
     output = await run_worker("resourcera._provider_worker", config, "platform", "-")
-    try:
-        return PlatformAccelerators.model_validate_json(output)
-    except ValidationError as exc:
-        raise ProviderError(f"platform provider returned an invalid report: {exc}") from exc
+    return decode_worker_report(PlatformAccelerators, output, "platform provider")

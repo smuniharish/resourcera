@@ -15,11 +15,17 @@ from hypothesis import strategies as st
 from resourcera import (
     AdmissionRejectedError,
     AdmissionRequest,
+    CapacityFeedback,
+    FailureFeedback,
+    FailureKind,
+    LeaseReferenceRequest,
     ManagerStateError,
     RemoteConcurrencyConfig,
     RemoteConcurrencyController,
     RemoteConcurrencyRejectedError,
     RemoteOverloadFeedback,
+    RemoteOverloadReason,
+    RemoteOverloadStatus,
     RemoteSuccessFeedback,
     ReservationRequest,
     ResourceConfig,
@@ -64,15 +70,19 @@ async def test_remote_feedback_is_burst_aggregated_and_recovers() -> None:
         now[0] = 1.0
         first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert first.state.current_limit == 4
-        first.report_overload(RemoteOverloadFeedback(status_code=429))
-        first.report_overload(RemoteOverloadFeedback(status_code=503))
+        first.report_overload(
+            RemoteOverloadFeedback(status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS)
+        )
+        first.report_overload(
+            RemoteOverloadFeedback(status_code=RemoteOverloadStatus.SERVICE_UNAVAILABLE)
+        )
         assert first.state.current_limit == 2
         assert first.state.overload_count == 2
         assert second.state.current_limit == 3
         assert second.state.history == ()
-        first.report_capacity(2)
+        first.report_capacity(CapacityFeedback(capacity=2))
         assert first.state.authoritative_capacity == 2
-        first.report_failure(kind="authentication")
+        first.report_failure(FailureFeedback(kind=FailureKind.AUTHENTICATION))
         assert first.state.current_limit == 2
         now[0] = 3.0
         for _ in range(4):
@@ -82,7 +92,7 @@ async def test_remote_feedback_is_burst_aggregated_and_recovers() -> None:
         for _ in range(4):
             first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         assert first.state.current_limit == 2
-        first.report_capacity(None)
+        first.report_capacity(CapacityFeedback(capacity=None))
         now[0] = 5.0
         for _ in range(4):
             first.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
@@ -99,7 +109,7 @@ async def test_latency_and_non_overload_failures_prevent_increase() -> None:
         controller._clock = lambda: now[0]
         controller._window_started = 0.0
         controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
-        controller.report_failure(kind="invalid_request")
+        controller.report_failure(FailureFeedback(kind=FailureKind.INVALID_REQUEST))
         now[0] = 1.0
         controller.report_success(RemoteSuccessFeedback(latency_seconds=2.0))
         assert controller.state.current_limit == 1
@@ -210,7 +220,11 @@ async def test_retry_after_delays_new_requests_without_blocking_event_loop() -> 
     async with RemoteConcurrencyController(
         RemoteConcurrencyConfig(key="endpoint", initial_concurrency=2, wait_timeout_seconds=0.1)
     ) as controller:
-        controller.report_overload(RemoteOverloadFeedback(status_code=429, retry_after="1"))
+        controller.report_overload(
+            RemoteOverloadFeedback(
+                status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS, retry_after="1"
+            )
+        )
         ticked = anyio.Event()
 
         async def tick() -> None:
@@ -232,7 +246,9 @@ async def test_cancellation_during_cooldown_releases_remote_permit() -> None:
     async with RemoteConcurrencyController(
         RemoteConcurrencyConfig(key="endpoint", cooldown_seconds=0.1)
     ) as controller:
-        controller.report_overload(RemoteOverloadFeedback(status_code=503))
+        controller.report_overload(
+            RemoteOverloadFeedback(status_code=RemoteOverloadStatus.SERVICE_UNAVAILABLE)
+        )
         done = anyio.Event()
         scopes: list[anyio.CancelScope] = []
 
@@ -349,7 +365,9 @@ async def test_simulated_gateway_capacity_drop_and_recovery() -> None:
                 controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
             for _ in range(max(0, limit - capacity)):
                 overloads += 1
-                controller.report_overload(RemoteOverloadFeedback(status_code=429))
+                controller.report_overload(
+                    RemoteOverloadFeedback(status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS)
+                )
         assert max(limits[:20]) >= 6
         assert min(limits[20:35]) <= 3
         assert max(limits[35:]) >= 6
@@ -369,9 +387,11 @@ async def test_feedback_is_bound_to_the_owning_event_loop_thread() -> None:
         with pytest.raises(RuntimeError, match="from_thread"):
             await anyio.to_thread.run_sync(direct)
         for call in (
-            lambda: controller.report_overload(RemoteOverloadFeedback(status_code=429)),
-            lambda: controller.report_failure(kind="authentication"),
-            lambda: controller.report_capacity(1),
+            lambda: controller.report_overload(
+                RemoteOverloadFeedback(status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS)
+            ),
+            lambda: controller.report_failure(FailureFeedback(kind=FailureKind.AUTHENTICATION)),
+            lambda: controller.report_capacity(CapacityFeedback(capacity=1)),
         ):
             with pytest.raises(RuntimeError):
                 await anyio.to_thread.run_sync(call)
@@ -383,7 +403,9 @@ async def test_feedback_is_bound_to_the_owning_event_loop_thread() -> None:
                 lambda: controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
             )
             anyio.from_thread.run_sync(
-                lambda: controller.report_overload(RemoteOverloadFeedback(status_code=503))
+                lambda: controller.report_overload(
+                    RemoteOverloadFeedback(status_code=RemoteOverloadStatus.SERVICE_UNAVAILABLE)
+                )
             )
 
         await anyio.to_thread.run_sync(marshalled)
@@ -399,8 +421,8 @@ async def test_controller_created_off_loop_binds_on_first_loop_use() -> None:
         async with controller.slot():
             assert controller.state.in_flight == 1
         with pytest.raises(RuntimeError):
-            await anyio.to_thread.run_sync(lambda: controller.report_capacity(1))
-        controller.report_capacity(1)
+            await anyio.to_thread.run_sync(controller.report_capacity, CapacityFeedback(capacity=1))
+        controller.report_capacity(CapacityFeedback(capacity=1))
         assert controller.state.authoritative_capacity == 1
 
 
@@ -537,9 +559,11 @@ async def _bind_in_this_loop(controller: RemoteConcurrencyController) -> object:
 def _owner_only_calls(controller: RemoteConcurrencyController) -> list[Callable[[], object]]:
     return [
         lambda: controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1)),
-        lambda: controller.report_overload(RemoteOverloadFeedback(status_code=503)),
-        lambda: controller.report_failure(kind="authentication"),
-        lambda: controller.report_capacity(1),
+        lambda: controller.report_overload(
+            RemoteOverloadFeedback(status_code=RemoteOverloadStatus.SERVICE_UNAVAILABLE)
+        ),
+        lambda: controller.report_failure(FailureFeedback(kind=FailureKind.AUTHENTICATION)),
+        lambda: controller.report_capacity(CapacityFeedback(capacity=1)),
         lambda: controller.state,
     ]
 
@@ -649,9 +673,11 @@ async def test_concurrent_feedback_from_many_tasks_is_consistent() -> None:
             async with controller.slot():
                 await anyio.lowlevel.checkpoint()
                 if index % 10 == 0:
-                    controller.report_overload(RemoteOverloadFeedback(status_code=429))
+                    controller.report_overload(
+                        RemoteOverloadFeedback(status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS)
+                    )
                 elif index % 10 == 1:
-                    controller.report_failure(kind="application_error")
+                    controller.report_failure(FailureFeedback(kind=FailureKind.APPLICATION_ERROR))
                 else:
                     controller.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
 
@@ -676,14 +702,18 @@ async def test_feedback_racing_shutdown_is_rejected_without_corrupting_state() -
             await manager.close()
             for call in (
                 lambda: controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1)),
-                lambda: controller.report_overload(RemoteOverloadFeedback(status_code=429)),
-                lambda: controller.report_failure(kind="authentication"),
-                lambda: controller.report_capacity(1),
+                lambda: controller.report_overload(
+                    RemoteOverloadFeedback(status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS)
+                ),
+                lambda: controller.report_failure(FailureFeedback(kind=FailureKind.AUTHENTICATION)),
+                lambda: controller.report_capacity(CapacityFeedback(capacity=1)),
             ):
                 with pytest.raises(ManagerStateError):
                     call()
             with pytest.raises(RuntimeError):
-                await anyio.to_thread.run_sync(lambda: controller.report_capacity(1))
+                await anyio.to_thread.run_sync(
+                    controller.report_capacity, CapacityFeedback(capacity=1)
+                )
             assert controller.state.in_flight == 1
         state = controller.state
         assert (state.in_flight, state.success_count, state.overload_count) == (0, 1, 0)
@@ -749,7 +779,7 @@ async def test_stale_samples_expire_and_lose_influence() -> None:
         now = fake_clock(controller)
         controller.report_success(RemoteSuccessFeedback(latency_seconds=0.1))
         for _ in range(3):
-            controller.report_failure(kind="application_error")
+            controller.report_failure(FailureFeedback(kind=FailureKind.APPLICATION_ERROR))
         # Old failures would hold the limit; once they expire, fresh successes decide.
         now[0] = 120
         for _ in range(4):
@@ -787,10 +817,12 @@ async def test_observation_window_memory_is_bounded() -> None:
         )
     ) as controller:
         now = fake_clock(controller)
-        controller.report_overload(RemoteOverloadFeedback(status_code=429))
+        controller.report_overload(
+            RemoteOverloadFeedback(status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS)
+        )
         for _ in range(10_000):
             controller.report_success(RemoteSuccessFeedback(latency_seconds=0.01))
-            controller.report_failure(kind="invalid_request")
+            controller.report_failure(FailureFeedback(kind=FailureKind.INVALID_REQUEST))
         assert len(controller._samples) == 16
         assert controller.state.current_limit == 1
         now[0] = 1
@@ -856,10 +888,10 @@ async def test_non_overload_failures_never_decrease_and_congestion_recovers() ->
         )
     ) as controller:
         now = fake_clock(controller)
-        for kind in ("authentication", "invalid_request", "application_error"):
-            controller.report_failure(kind=kind)
+        for kind in FailureKind:
+            controller.report_failure(FailureFeedback(kind=kind))
         assert (controller.state.current_limit, controller.state.overload_count) == (4, 0)
-        controller.report_overload(RemoteOverloadFeedback(reason="timeout"))
+        controller.report_overload(RemoteOverloadFeedback(reason=RemoteOverloadReason.TIMEOUT))
         assert (controller.state.current_limit, controller.state.timeout_count) == (2, 1)
         now[0] = 0.5
         for _ in range(40):
@@ -880,9 +912,15 @@ async def test_retry_after_extends_cooldown_and_expiry_restores_fast_admission()
         RemoteConcurrencyConfig(key="endpoint", initial_concurrency=2, cooldown_seconds=1)
     ) as controller:
         now = fake_clock(controller)
-        controller.report_overload(RemoteOverloadFeedback(status_code=429, retry_after="5"))
+        controller.report_overload(
+            RemoteOverloadFeedback(
+                status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS, retry_after="5"
+            )
+        )
         assert controller.state.cooldown_remaining_seconds == 5
-        controller.report_overload(RemoteOverloadFeedback(status_code=503))
+        controller.report_overload(
+            RemoteOverloadFeedback(status_code=RemoteOverloadStatus.SERVICE_UNAVAILABLE)
+        )
         assert controller.state.current_limit == 1
         assert controller.state.cooldown_remaining_seconds == 5
         now[0] = 5.0
@@ -916,7 +954,7 @@ async def test_capacity_drop_while_requests_are_active_drains_before_admitting()
             with anyio.fail_after(2):
                 while controller.state.in_flight != 4:
                     await anyio.lowlevel.checkpoint()
-            controller.report_capacity(2)
+            controller.report_capacity(CapacityFeedback(capacity=2))
             assert (controller.state.current_limit, controller.state.in_flight) == (2, 4)
             tasks.start_soon(late)
             with anyio.fail_after(2):
@@ -935,6 +973,21 @@ async def test_capacity_drop_while_requests_are_active_drains_before_admitting()
                 await admitted.wait()
             holders[3].set()
         assert (controller.state.in_flight, controller.state.pending_count) == (0, 0)
+
+
+@pytest.mark.anyio
+async def test_invalid_feedback_leaves_the_remote_controller_unchanged() -> None:
+    async with RemoteConcurrencyController(
+        RemoteConcurrencyConfig(key="endpoint", min_concurrency=2, initial_concurrency=4)
+    ) as controller:
+        initial = controller.state
+        with pytest.raises(TypeError, match="FailureFeedback"):
+            controller.report_failure(FailureKind.INVALID_REQUEST)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="CapacityFeedback"):
+            controller.report_capacity(3)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="min_concurrency"):
+            controller.report_capacity(CapacityFeedback(capacity=1))
+        assert controller.state == initial
 
 
 @settings(max_examples=200, deadline=None)
@@ -962,11 +1015,13 @@ def test_feedback_sequences_keep_the_limit_within_bounds(operations: list[tuple]
             if name == "success":
                 controller.report_success(RemoteSuccessFeedback(latency_seconds=value))
             elif name == "overload":
-                controller.report_overload(RemoteOverloadFeedback(status_code=value))
+                controller.report_overload(
+                    RemoteOverloadFeedback(status_code=RemoteOverloadStatus(value))
+                )
             elif name == "failure":
-                controller.report_failure(kind=value)
+                controller.report_failure(FailureFeedback(kind=FailureKind(value)))
             elif name == "capacity":
-                controller.report_capacity(value)
+                controller.report_capacity(CapacityFeedback(capacity=value))
             else:
                 now[0] += value
             state = controller.state
@@ -1068,7 +1123,7 @@ async def test_local_and_remote_admission_release_both_on_every_path(
                 ):
                     pytest.fail("local capacity is exhausted")
             for lease in held:
-                await manager.release(lease)
+                await manager.release(LeaseReferenceRequest(lease_id=lease.id))
             await assert_no_leaks()
 
             for _ in range(50):

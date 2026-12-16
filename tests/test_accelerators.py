@@ -1,3 +1,4 @@
+import ctypes
 import os
 import sys
 import threading
@@ -22,6 +23,7 @@ from resourcera.accelerators import (
     PlatformAccelerators,
     _linux_amdgpu,
     _linux_devices,
+    discover_platform,
     merge_platform,
     run_provider,
 )
@@ -78,6 +80,93 @@ def test_amd_sysfs_reports_available_and_invalid_metrics_separately(tmp_path: Pa
     assert result.utilization_percent is None
     assert result.metric_status["utilization_percent"] is MetricStatus.ERROR
     assert result.metric_status["process_memory_bytes"] is MetricStatus.UNSUPPORTED
+
+
+def test_windows_discovery_retries_interface_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = "PCI\\VEN_10DE&DEV_0001\0PCI\\VEN_1002&DEV_0002\0ACPI\\DISPLAY\0\0"
+    attempts = 0
+
+    def size(result, *_):
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_uint32)).contents.value = len(paths)
+        return 0
+
+    def interfaces(_guid, _device, buffer, _length, _flags):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return 0x1A
+        buffer[:] = paths
+        return 0
+
+    library = SimpleNamespace(
+        CM_Get_Device_Interface_List_SizeW=size, CM_Get_Device_Interface_ListW=interfaces
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "win32")
+        patch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: library, raising=False)
+        inventory = discover_platform()
+    assert inventory.complete
+    assert [(item.vendor, item.kind) for item in inventory.devices] == [
+        ("NVIDIA", "gpu"),
+        ("AMD", "gpu"),
+        (None, "display-controller"),
+    ]
+
+
+def test_macos_discovery_retains_identified_services(monkeypatch: pytest.MonkeyPatch) -> None:
+    entries = iter((1, 2, 0))
+    released: list[int] = []
+
+    def matching_services(_port, _match, iterator):
+        ctypes.cast(iterator, ctypes.POINTER(ctypes.c_uint32)).contents.value = 42
+        return 0
+
+    def service_name(entry, name):
+        if entry == 2:
+            return 1
+        name.value = b"AGXGPU"
+        return 0
+
+    def registry_id(entry, result):
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_uint64)).contents.value = entry
+        return 0
+
+    library = SimpleNamespace(
+        IOServiceMatching=lambda _: 1,
+        IOServiceGetMatchingServices=matching_services,
+        IOIteratorNext=lambda _: next(entries),
+        IORegistryEntryGetName=service_name,
+        IORegistryEntryGetRegistryEntryID=registry_id,
+        IOObjectRelease=lambda entry: released.append(entry),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "darwin")
+        patch.setattr(ctypes, "CDLL", lambda _: library)
+        patch.setattr("resourcera.accelerators.platform.machine", lambda: "arm64")
+        inventory = discover_platform()
+    assert not inventory.complete
+    assert [(item.id, item.vendor) for item in inventory.devices] == [("iokit:1", "Apple")]
+    assert "service 2" in inventory.diagnostics[0]
+    assert released == [1, 2, 42]
+
+
+@pytest.mark.parametrize(
+    ("system", "library", "error"),
+    [("win32", "WinDLL", PermissionError), ("darwin", "CDLL", FileNotFoundError)],
+)
+def test_platform_library_failure_reports_incomplete_inventory(
+    monkeypatch: pytest.MonkeyPatch, system: str, library: str, error: type[OSError]
+) -> None:
+    def load(*args, **kwargs):
+        raise error("driver library unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", system)
+        patch.setattr(ctypes, library, load, raising=False)
+        inventory = discover_platform()
+    assert not inventory.complete
+    assert not inventory.devices
+    assert "driver library unavailable" in inventory.diagnostics[0]
 
 
 def test_incomplete_platform_refresh_preserves_device_age() -> None:
@@ -236,7 +325,11 @@ async def test_custom_provider_is_executed_in_a_child(
 ) -> None:
     source = (
         "from resourcera import DeviceReading, DeviceStatus, ProviderInfo, ProviderReport\n"
+        "import sys\n"
+        "print('import diagnostic')\n"
         "async def probe():\n"
+        "    print('provider diagnostic')\n"
+        "    print('provider warning', file=sys.stderr)\n"
         "    return ProviderReport(provider=ProviderInfo(name='child', "
         "statuses=(DeviceStatus.PROVIDER_AVAILABLE,)), "
         "devices=(DeviceReading(id='child:1', kind='accelerator', source='child', "
@@ -245,9 +338,63 @@ async def test_custom_provider_is_executed_in_a_child(
     (tmp_path / "example_provider.py").write_text(source, encoding="utf-8")
     pythonpath = os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", "")))
     monkeypatch.setenv("PYTHONPATH", pythonpath)
-    report = await run_provider("custom", "example_provider:probe", ResourceConfig())
-    assert report.provider.name == "child"
-    assert report.devices[0].id == "child:1"
+
+    async def invoke() -> None:
+        report = await run_provider(
+            "custom", "example_provider:probe", ResourceConfig(provider_timeout_seconds=15)
+        )
+        assert report.provider.name == "child"
+        assert report.devices[0].id == "child:1"
+
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(invoke)
+        tasks.start_soon(invoke)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ("bad-spec", "exited with status"),
+        ("missing_provider_for_resourcera:probe", "exited with status"),
+        ("broken_provider:raises", "exited with status"),
+        ("broken_provider:invalid", "exited with status"),
+        ("broken_provider:unserializable", "exited with status"),
+        ("broken_provider:raw_stdout", "invalid JSON report"),
+    ],
+)
+async def test_custom_provider_failures_are_reported_without_raw_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec: str, message: str
+) -> None:
+    (tmp_path / "broken_provider.py").write_text(
+        """
+import os
+from resourcera import ProviderInfo, ProviderReport
+
+def raises():
+    raise RuntimeError('private provider value')
+
+def invalid():
+    return {'private provider value': object()}
+
+def unserializable():
+    return _report().model_copy(update={'devices': (object(),)})
+
+def raw_stdout():
+    os.write(1, b'private provider value\\n')
+    return _report()
+
+def _report():
+    return ProviderReport(provider=ProviderInfo(name='worker', statuses=('provider_available',)))
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", "")))
+    )
+    with pytest.raises(ProviderError, match=message) as error:
+        await run_provider("custom", spec, ResourceConfig(provider_timeout_seconds=15))
+    assert "private provider value" not in str(error.value)
 
 
 @pytest.mark.anyio

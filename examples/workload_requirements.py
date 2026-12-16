@@ -2,14 +2,14 @@
 
 import anyio
 
-from resourcera import ResourceManager, WorkloadProfile, WorkloadRequirements
+from resourcera import CapacityRequest, ResourceManager, WorkloadProfile, WorkloadRequirements
 
 
 async def main() -> None:
     async with ResourceManager() as resources:
         for profile in (*WorkloadProfile, "custom-batch"):
             request = WorkloadRequirements(memory="32MiB", profile=profile)
-            estimate = await resources.capacity(request)
+            estimate = await resources.capacity(CapacityRequest(requirements=request))
             print(profile, "estimated concurrency:", estimate.max_concurrency)
 
 

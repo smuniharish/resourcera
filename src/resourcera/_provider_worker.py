@@ -9,6 +9,7 @@ import re
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import redirect_stdout
 from types import ModuleType
 
 from resourcera.accelerators import DeviceReading, ProviderReport, discover_platform
@@ -226,18 +227,17 @@ def main() -> None:
     if len(sys.argv) != 3:
         raise ValueError("provider worker requires a kind and an argument")
     kind, argument = sys.argv[1:]
-    if kind == "platform":
-        report = discover_platform().model_copy(update={"cpu_seconds": time.process_time()})
-        print(report.model_dump_json())
-        return
-    if kind == "nvidia":
-        report = nvidia_report(int(argument))
-    elif kind == "custom":
-        report = _custom_report(argument)
-    else:
-        raise ValueError(f"unknown provider kind: {kind}")
+    with redirect_stdout(sys.stderr):
+        if kind == "platform":
+            report = discover_platform()
+        elif kind == "nvidia":
+            report = nvidia_report(int(argument))
+        elif kind == "custom":
+            report = _custom_report(argument)
+        else:
+            raise ValueError(f"unknown provider kind: {kind}")
     report = report.model_copy(update={"cpu_seconds": time.process_time()})
-    print(report.model_dump_json())
+    sys.stdout.buffer.write(report.model_dump_json().encode("utf-8"))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import json
 import platform
 import sys
 import time
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import psutil
@@ -60,9 +61,10 @@ def collect() -> dict[str, object]:
 
 def main() -> None:
     """Write a bounded inventory report to the supervising process."""
-    report = collect()
+    with redirect_stdout(sys.stderr):
+        report = collect()
     report["cpu_seconds"] = time.process_time()
-    print(json.dumps(report, separators=(",", ":")))
+    sys.stdout.buffer.write(json.dumps(report, separators=(",", ":")).encode("utf-8"))
 
 
 if __name__ == "__main__":

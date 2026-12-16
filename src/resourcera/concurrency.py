@@ -33,7 +33,14 @@ from resourcera.models import (
     WorkloadRequirements,
 )
 from resourcera.remote import _LoopOwner
-from resourcera.requests import AdaptiveConcurrencyRequest, AdmissionRequest, SyncCall, _Unset
+from resourcera.requests import (
+    AdaptiveConcurrencyRequest,
+    AdmissionRequest,
+    CapacityRequest,
+    OverloadFeedback,
+    SyncCall,
+    _Unset,
+)
 
 if TYPE_CHECKING:
     from resourcera.manager import ResourceManager, _AdmissionContext
@@ -379,7 +386,9 @@ class ConcurrencyController:
                 raise ManagerStateError("the concurrency controller is closed")
             try:
                 snapshot = await self._manager.snapshot()
-                capacity = await self._manager.capacity(self.requirements)
+                capacity = await self._manager.capacity(
+                    CapacityRequest(requirements=self.requirements)
+                )
             except ProviderError as exc:
                 self._reason = f"Holding the limit because resource data failed: {exc}"
                 return self.state
@@ -481,18 +490,22 @@ class ConcurrencyController:
             recommendation,
         )
 
-    def signal_overload(self, reason: str = "The application reported overload.") -> None:
+    def signal_overload(self, feedback: OverloadFeedback) -> None:
         """Halve the limit immediately after external feedback such as timeouts or HTTP 429.
 
         Call it from the controller's owning event loop; other loops and threads raise
         ``RuntimeError``.
         """
         self._owner.check()
+        if not isinstance(feedback, OverloadFeedback):
+            raise TypeError("feedback must be an OverloadFeedback")
         if self._closed or self._recommendation is None:
             return
         limit = max(self._minimum, self.current_limit // 2)
         self._smoothed = float(limit)
-        self._set_limit(limit, f"Decreased multiplicatively: {reason}", self._recommendation)
+        self._set_limit(
+            limit, f"Decreased multiplicatively: {feedback.reason}", self._recommendation
+        )
         self._last_change = self._clock()
 
     def _rejection(

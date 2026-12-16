@@ -47,6 +47,7 @@ framework.
 import anyio
 
 from resourcera import (
+    CapacityRequest,
     AdmissionRejectedError,
     AdmissionRequest,
     ResourceManager,
@@ -59,7 +60,7 @@ async def main():
         snapshot = await resources.snapshot()
         print("Memory status:", snapshot.memory.available_bytes.status)
         requirements = WorkloadRequirements(memory="64MiB")
-        estimate = await resources.capacity(requirements)
+        estimate = await resources.capacity(CapacityRequest(requirements=requirements))
         print("Capacity:", estimate.max_concurrency, estimate.limiting_resource)
         try:
             async with resources.admission(AdmissionRequest(requirements=requirements)) as decision:

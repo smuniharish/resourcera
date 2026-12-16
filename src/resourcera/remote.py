@@ -11,7 +11,6 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from types import TracebackType
-from typing import Literal
 
 import anyio
 import anyio.lowlevel
@@ -21,8 +20,11 @@ from pydantic import Field
 from resourcera.exceptions import ManagerStateError, ResourceError
 from resourcera.models import FrozenModel
 from resourcera.requests import (
+    CapacityFeedback,
+    FailureFeedback,
     RemoteConcurrencyConfig,
     RemoteOverloadFeedback,
+    RemoteOverloadReason,
     RemoteSuccessFeedback,
 )
 
@@ -31,7 +33,6 @@ _OWNER_ERROR = (
     "another or ended event loop cannot use them. From a worker thread, call "
     "anyio.from_thread.run_sync(...) instead"
 )
-_DEFAULT_OVERLOAD = RemoteOverloadFeedback()
 
 
 def _current_token() -> EventLoopToken | None:
@@ -336,7 +337,7 @@ class RemoteConcurrencyController:
             samples.popleft()
         samples.append((now, success, latency, queue_wait))
 
-    def report_overload(self, feedback: RemoteOverloadFeedback = _DEFAULT_OVERLOAD) -> None:
+    def report_overload(self, feedback: RemoteOverloadFeedback) -> None:
         """Report overload; repeated feedback during one cooldown is aggregated."""
         self._owner.check()
         if self._closed:
@@ -346,7 +347,7 @@ class RemoteConcurrencyController:
         delay = _retry_after_seconds(feedback.retry_after)
         now = self._clock()
         self._overloads += 1
-        if feedback.reason == "timeout":
+        if feedback.reason is RemoteOverloadReason.TIMEOUT:
             self._timeouts += 1
         if now >= self._cooldown_until:
             self._set_limit(
@@ -359,26 +360,25 @@ class RemoteConcurrencyController:
         self._samples.clear()
         self._record(now, False, None, None)
 
-    def report_failure(
-        self, *, kind: Literal["authentication", "invalid_request", "application_error"]
-    ) -> None:
+    def report_failure(self, feedback: FailureFeedback) -> None:
         """Record a non-congestion failure without classifying it as overload."""
         self._owner.check()
         if self._closed:
             raise ManagerStateError("the remote controller is closed")
-        if kind not in ("authentication", "invalid_request", "application_error"):
-            raise ValueError("invalid non-overload failure kind")
+        if not isinstance(feedback, FailureFeedback):
+            raise TypeError("feedback must be a FailureFeedback")
         self._failures += 1
         self._record(self._clock(), False, None, None)
-        self._reason = f"Holding after {kind}; it is not classified as congestion."
+        self._reason = f"Holding after {feedback.kind}; it is not classified as congestion."
 
-    def report_capacity(self, capacity: int | None) -> None:
+    def report_capacity(self, feedback: CapacityFeedback) -> None:
         """Set or clear an authoritative endpoint ceiling; increases remain gradual."""
         self._owner.check()
         if self._closed:
             raise ManagerStateError("the remote controller is closed")
-        if capacity is not None and (isinstance(capacity, bool) or not isinstance(capacity, int)):
-            raise TypeError("capacity must be an integer or None")
+        if not isinstance(feedback, CapacityFeedback):
+            raise TypeError("feedback must be a CapacityFeedback")
+        capacity = feedback.capacity
         if capacity is not None and capacity < self._minimum:
             raise ValueError("capacity cannot be less than min_concurrency")
         self._authoritative_capacity = capacity

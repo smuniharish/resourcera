@@ -5,6 +5,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from resourcera import (
+    CapacityRequest,
     DeviceReading,
     DeviceStatus,
     MetricStatus,
@@ -226,15 +227,19 @@ def test_increasing_safety_margin_never_increases_capacity(
 async def test_public_capacity_uses_cached_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     async with ResourceManager() as manager:
         first = await manager.snapshot()
-        result = await manager.capacity(WorkloadRequirements.model_validate({"memory": "1MB"}))
+        result = await manager.capacity(
+            CapacityRequest(requirements=WorkloadRequirements(memory="1MB"))
+        )
         assert result.snapshot_id == first.id
         assert result.available["memory"].unit == "bytes"
-        general = await manager.capacity()
+        general = await manager.capacity(CapacityRequest())
         assert general.snapshot_id == first.id
         assert (general.max_concurrency, general.limiting_resource) == (None, None)
         assert general.available.keys() == result.available.keys()
-        with pytest.raises(TypeError, match="WorkloadRequirements"):
+        with pytest.raises(TypeError, match="CapacityRequest"):
             await manager.capacity({"memory": "1MB"})  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="CapacityRequest"):
+            await manager.capacity(WorkloadRequirements(memory="1MB"))  # type: ignore[arg-type]
 
 
 def test_capacity_without_requirements_reports_availability_only(

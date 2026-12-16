@@ -6,6 +6,7 @@ import anyio
 from resourcera import (
     AdmissionRejectedError,
     AdmissionRequest,
+    CapacityRequest,
     ResourceConfig,
     ResourceManager,
     Scope,
@@ -20,7 +21,7 @@ async def main():
         print(snapshot.memory.available_bytes.value)
         print(snapshot.memory.available_bytes.status)
 
-        estimate = await manager.capacity(requirements)
+        estimate = await manager.capacity(CapacityRequest(requirements=requirements))
         print(estimate.max_concurrency, estimate.limiting_resource)
 
         try:

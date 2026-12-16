@@ -22,6 +22,8 @@ from resourcera import (
     AdmissionRejectedError,
     AdmissionRequest,
     AdmissionState,
+    CapacityRequest,
+    LeaseReferenceRequest,
     ManagerStateError,
     ReservationError,
     ReservationRequest,
@@ -82,7 +84,9 @@ async def test_reservations_consume_capacity_and_are_idempotent(snapshot: Resour
         second = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate(request))
         )
-        capacity = await manager.capacity(WorkloadRequirements.model_validate(request))
+        capacity = await manager.capacity(
+            CapacityRequest(requirements=WorkloadRequirements.model_validate(request))
+        )
         assert capacity.max_concurrency == 0
         with pytest.raises(AdmissionRejectedError) as rejected:
             await manager.reserve(
@@ -94,13 +98,13 @@ async def test_reservations_consume_capacity_and_are_idempotent(snapshot: Resour
             AdmissionReasonCode.CPU_CAPACITY,
             AdmissionReasonCode.MEMORY_CAPACITY,
         }
-        await manager.release(first)
-        await manager.release(first)
+        await manager.release(LeaseReferenceRequest(lease_id=first.id))
+        await manager.release(LeaseReferenceRequest(lease_id=first.id))
         third = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate(request))
         )
-        await manager.release(second)
-        await manager.release(third)
+        await manager.release(LeaseReferenceRequest(lease_id=second.id))
+        await manager.release(LeaseReferenceRequest(lease_id=third.id))
     finally:
         await manager.close()
 
@@ -173,27 +177,23 @@ async def test_temporary_or_stale_memory_limits_are_not_classified_as_impossible
 
 
 @pytest.mark.anyio
-async def test_reservation_operations_reject_invalid_lease_identifiers(
+async def test_reservation_operations_require_a_lease_reference(
     snapshot: ResourceSnapshot,
 ) -> None:
     manager = await start_manager(snapshot, settings())
     try:
         for operation in (manager.reservation, manager.renew, manager.release):
-            for value in (None, False, 123, object()):
-                with pytest.raises(TypeError, match="lease"):
+            for value in (None, False, 123, object(), "", "invalid lease", "a" * 129):
+                with pytest.raises(TypeError, match="LeaseReferenceRequest"):
                     await operation(value)  # type: ignore[arg-type]
-            for value in ("", "invalid lease", "a" * 129):
-                with pytest.raises(ValueError, match="lease_id"):
-                    await operation(value)
 
         lease = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements(memory="1MiB"))
         )
-        malformed = lease.model_copy(update={"id": 123})
-        with pytest.raises(TypeError, match="lease"):
-            await manager.release(malformed)
-        assert (await manager.reservation(lease)).id == lease.id
-        await manager.release(lease)
+        with pytest.raises(TypeError, match="LeaseReferenceRequest"):
+            await manager.release(lease)  # type: ignore[arg-type]
+        assert (await manager.reservation(LeaseReferenceRequest(lease_id=lease.id))).id == lease.id
+        await manager.release(LeaseReferenceRequest(lease_id=lease.id))
     finally:
         await manager.close()
 
@@ -209,13 +209,14 @@ async def test_returned_lease_capacity_does_not_mutate_owned_reservation(
         )
         assert lease.decision.capacity.available
         lease.decision.capacity.available.clear()
-        inspected = await manager.reservation(lease.id)
+        reference = LeaseReferenceRequest(lease_id=lease.id)
+        inspected = await manager.reservation(reference)
         assert inspected.decision.capacity.available
         inspected.decision.capacity.available.clear()
-        renewed = await manager.renew(lease.id)
+        renewed = await manager.renew(reference)
         assert renewed.decision.capacity.available
         renewed.decision.capacity.available.clear()
-        assert (await manager.reservation(lease.id)).decision.capacity.available
+        assert (await manager.reservation(reference)).decision.capacity.available
     finally:
         await manager.close()
 
@@ -236,12 +237,12 @@ async def test_process_managers_share_claims(snapshot: ResourceSnapshot) -> None
                 )
             )
         with pytest.raises(ReservationError, match="another owner"):
-            await second.release(lease.id)
-        await first.release(lease)
+            await second.release(LeaseReferenceRequest(lease_id=lease.id))
+        await first.release(LeaseReferenceRequest(lease_id=lease.id))
         replacement = await second.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
-        await second.release(replacement)
+        await second.release(LeaseReferenceRequest(lease_id=replacement.id))
     finally:
         await second.close()
         await first.close()
@@ -345,7 +346,7 @@ async def test_waiters_are_bounded_and_prioritized(snapshot: ResourceSnapshot) -
                 )
             )
             order.append(priority)
-            await manager.release(lease)
+            await manager.release(LeaseReferenceRequest(lease_id=lease.id))
 
         async def queue_size() -> int:
             async def size(runtime):
@@ -395,7 +396,7 @@ async def test_waiters_are_bounded_and_prioritized(snapshot: ResourceSnapshot) -
             queued_at = time.monotonic()
             while time.monotonic() <= queued_at:  # noqa: ASYNC110 - polls the clock itself
                 await anyio.sleep(0.001)
-            await manager.release(held)
+            await manager.release(LeaseReferenceRequest(lease_id=held.id))
         assert order == [10, 1]
         state = await manager.admission_state()
         assert state.queue_depth == 0
@@ -462,7 +463,7 @@ async def test_low_priority_waiter_is_not_starved_by_later_high_priority_traffic
             admitted.append(name)
             await anyio.lowlevel.checkpoint()
             active -= 1
-            await manager.release(lease)
+            await manager.release(LeaseReferenceRequest(lease_id=lease.id))
 
         async def queued(depth: int) -> None:
             with anyio.fail_after(5):
@@ -477,7 +478,7 @@ async def test_low_priority_waiter_is_not_starved_by_later_high_priority_traffic
                 await queued(2 + index)
             state = await manager.admission_state()
             assert state.priority_distribution == ((10, 4), (0, 1))
-            await manager.release(held)
+            await manager.release(LeaseReferenceRequest(lease_id=held.id))
         assert admitted == ["high-0", "high-1", "low", "high-2", "high-3"]
         assert peak == 1
         state = await manager.admission_state()
@@ -512,7 +513,7 @@ async def test_bypass_budget_is_charged_at_insertion_even_if_the_overtaker_cance
                 )
             )
             admitted.append(name)
-            await manager.release(lease)
+            await manager.release(LeaseReferenceRequest(lease_id=lease.id))
 
     try:
         held = await manager.reserve(
@@ -530,7 +531,7 @@ async def test_bypass_budget_is_charged_at_insertion_even_if_the_overtaker_cance
             # The cancelled request already spent the low waiter's only bypass.
             tasks.start_soon(waiter, "high", 9)
             await queued(2)
-            await manager.release(held)
+            await manager.release(LeaseReferenceRequest(lease_id=held.id))
         assert admitted == ["low", "high"]
         state = await manager.admission_state()
         assert (state.queue_depth, state.active_reservations) == (0, 0)
@@ -573,7 +574,7 @@ async def test_repeated_priority_contention_keeps_the_bypass_bound(
                 into.append(name)
                 await anyio.lowlevel.checkpoint()
                 active -= 1
-                await manager.release(lease)
+                await manager.release(LeaseReferenceRequest(lease_id=lease.id))
 
             held = await manager.reserve(
                 ReservationRequest(
@@ -586,7 +587,7 @@ async def test_repeated_priority_contention_keeps_the_bypass_bound(
                 for index in range(3):
                     tasks.start_soon(waiter, f"high-{index}", 5 + round_)
                     await queued(2 + index)
-                await manager.release(held)
+                await manager.release(LeaseReferenceRequest(lease_id=held.id))
             assert admitted == ["high-0", "low", "high-1", "high-2"], round_
             state = await manager.admission_state()
             assert (state.queue_depth, state.active_reservations) == (0, 0)
@@ -685,11 +686,11 @@ async def test_wait_timeout_and_external_cancellation_cleanup(snapshot: Resource
             scopes[0].cancel()
             with anyio.fail_after(2):
                 await finished.wait()
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
         lease = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
-        await manager.release(lease)
+        await manager.release(LeaseReferenceRequest(lease_id=lease.id))
     finally:
         await manager.close()
 
@@ -730,13 +731,13 @@ async def test_explicit_none_waits_beyond_configured_admission_timeout(
             assert timed_out.value.timed_out
             assert not finished.is_set()
             assert (await manager.admission_state()).queue_depth == 1
-            await manager.release(held)
+            await manager.release(LeaseReferenceRequest(lease_id=held.id))
             with anyio.fail_after(2):
                 await finished.wait()
         replacement = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
-        await manager.release(replacement)
+        await manager.release(LeaseReferenceRequest(lease_id=replacement.id))
     finally:
         await manager.close()
 
@@ -824,12 +825,14 @@ async def test_cancellation_after_commit_compensates(
             with anyio.fail_after(3):
                 await finished.wait()
         monkeypatch.setattr(store, "acquire", acquire)
-        capacity = await manager.capacity(WorkloadRequirements.model_validate({"memory": "1GB"}))
+        capacity = await manager.capacity(
+            CapacityRequest(requirements=WorkloadRequirements(memory="1GB"))
+        )
         assert capacity.max_concurrency == 1
         replacement = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
-        await manager.release(replacement)
+        await manager.release(LeaseReferenceRequest(lease_id=replacement.id))
     finally:
         proceed.set()
         await manager.close()
@@ -884,8 +887,9 @@ async def test_cancelled_duplicate_does_not_revoke_delivered_lease(
             scopes[0].cancel()
             with anyio.fail_after(2):
                 await finished.wait()
-        assert (await manager.reservation(delivered)).id == delivered.id
-        await manager.release(delivered)
+        reference = LeaseReferenceRequest(lease_id=delivered.id)
+        assert (await manager.reservation(reference)).id == delivered.id
+        await manager.release(reference)
     finally:
         await manager.close()
 
@@ -947,9 +951,9 @@ async def test_failed_compensation_does_not_renew_an_undelivered_lease(
         assert not owned.auto_renew
         monkeypatch.setattr(manager, "_call_runtime", original_call)
         with pytest.raises(ReservationError, match="failed compensation"):
-            await manager.reservation("orphan")
+            await manager.reservation(LeaseReferenceRequest(lease_id="orphan"))
         with pytest.raises(ReservationError, match="failed compensation"):
-            await manager.renew("orphan")
+            await manager.renew(LeaseReferenceRequest(lease_id="orphan"))
         with pytest.raises(ReservationError, match="failed compensation"):
             await manager.reserve(
                 ReservationRequest(
@@ -982,10 +986,10 @@ async def test_failed_release_preserves_a_delivered_lease(
     try:
         monkeypatch.setattr(store, "release", fail_release)
         with pytest.raises(ReservationError, match="release failed"):
-            await manager.release(lease)
-        assert (await manager.reservation(lease)).id == lease.id
+            await manager.release(LeaseReferenceRequest(lease_id=lease.id))
+        assert (await manager.reservation(LeaseReferenceRequest(lease_id=lease.id))).id == lease.id
         monkeypatch.setattr(store, "release", original_release)
-        await manager.release(lease)
+        await manager.release(LeaseReferenceRequest(lease_id=lease.id))
     finally:
         monkeypatch.setattr(store, "release", original_release)
         await manager.close()
@@ -1022,7 +1026,7 @@ async def test_release_during_duplicate_delivery_is_not_returned(
             tasks.start_soon(duplicate)
             with anyio.fail_after(5):
                 await ready.wait()
-                await manager.release(first)
+                await manager.release(LeaseReferenceRequest(lease_id=first.id))
             proceed.set()
         assert len(outcomes) == 1
         assert isinstance(outcomes[0], ReservationError)
@@ -1121,7 +1125,7 @@ async def test_old_delivery_cannot_compensate_reused_lease_id(
             tasks.start_soon(acquire, 0)
             with anyio.fail_after(10):
                 await ready[0].wait()
-                await manager.release(first)
+                await manager.release(LeaseReferenceRequest(lease_id=first.id))
                 tasks.start_soon(acquire, 1)
                 await ready[1].wait()
                 proceed[0].set()
@@ -1132,8 +1136,9 @@ async def test_old_delivery_cannot_compensate_reused_lease_id(
         replacement = outcomes[1]
         assert isinstance(replacement, ResourceLease)
         monkeypatch.setattr(manager, "_call_runtime", original_call)
-        assert (await manager.reservation(replacement)).id == replacement.id
-        await manager.release(replacement)
+        reference = LeaseReferenceRequest(lease_id=replacement.id)
+        assert (await manager.reservation(reference)).id == replacement.id
+        await manager.release(reference)
     finally:
         for event in proceed:
             event.set()
@@ -1192,7 +1197,7 @@ async def test_pending_duplicate_deliveries_do_not_grow_owned_state(
                 finally:
                     proceed.set()
         assert len(leases) == total
-        await manager.release(leases[0])
+        await manager.release(LeaseReferenceRequest(lease_id=leases[0].id))
     finally:
         proceed.set()
         await manager.close()
@@ -1263,7 +1268,7 @@ async def test_shutdown_during_lease_copy_prevents_delivery(
     manager = await start_manager(snapshot, settings(max_concurrency=1))
     request = ReservationRequest(requirements=WorkloadRequirements(memory="1MiB"))
     lease = await manager.reserve(request)
-    await manager.release(lease)
+    await manager.release(LeaseReferenceRequest(lease_id=lease.id))
     copy_started = threading.Event()
     resume_copy = threading.Event()
     original_copy = ResourceLease.model_copy
@@ -1372,7 +1377,7 @@ async def test_concurrent_and_repeated_shutdown_wake_queued_waiters(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
     with pytest.raises(ManagerStateError):
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
     with pytest.raises(ManagerStateError):
         await manager.start()
 
@@ -1404,7 +1409,7 @@ async def test_repeated_acquire_release_cancel_cycles_do_not_leak(
             state = await manager.admission_state()
             assert (state.queue_depth, state.active_reservations) == (0, 0)
         assert (
-            await manager.capacity(WorkloadRequirements.model_validate({"memory": "1GB"}))
+            await manager.capacity(CapacityRequest(requirements=WorkloadRequirements(memory="1GB")))
         ).max_concurrency == 2
     finally:
         await manager.close()
@@ -1450,7 +1455,7 @@ async def test_wait_deadline_compensates_a_late_commit(
                 finally:
                     resume.set()
         assert (
-            await manager.capacity(WorkloadRequirements.model_validate({"memory": "1GB"}))
+            await manager.capacity(CapacityRequest(requirements=WorkloadRequirements(memory="1GB")))
         ).max_concurrency == 1
     finally:
         resume.set()
@@ -1467,9 +1472,9 @@ async def test_renewal_expiry_and_admission_loss_notification(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
         await anyio.sleep(0.8)
-        renewed = await manager.reservation(lease)
+        renewed = await manager.reservation(LeaseReferenceRequest(lease_id=lease.id))
         assert renewed.expires_monotonic > lease.expires_monotonic
-        await manager.release(renewed)
+        await manager.release(LeaseReferenceRequest(lease_id=renewed.id))
 
         manual = await manager.reserve(
             ReservationRequest(
@@ -1479,9 +1484,9 @@ async def test_renewal_expiry_and_admission_loss_notification(
         )
         await anyio.sleep(0.8)
         with pytest.raises(ReservationError):
-            await manager.reservation(manual)
+            await manager.reservation(LeaseReferenceRequest(lease_id=manual.id))
         with pytest.raises(ReservationError):
-            await manager.release(manual)
+            await manager.release(LeaseReferenceRequest(lease_id=manual.id))
 
         assert manager._runtime is not None
         store = manager._runtime.coordinator()._store
@@ -1520,7 +1525,7 @@ async def test_context_releases_on_error_and_rejects_reuse(snapshot: ResourceSna
         lease = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
-        await manager.release(lease)
+        await manager.release(LeaseReferenceRequest(lease_id=lease.id))
     finally:
         await manager.close()
 
@@ -1556,7 +1561,7 @@ async def test_sqlite_contention_does_not_block_event_loop(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
         assert lease.scope is Scope.MACHINE
-        await manager.release(lease)
+        await manager.release(LeaseReferenceRequest(lease_id=lease.id))
     finally:
         if connection.in_transaction:
             connection.execute("ROLLBACK")
@@ -1641,7 +1646,7 @@ async def test_indefinite_waiter_heartbeats_without_admission_until_resources_fr
             # Heartbeats are liveness only: nothing was admitted or reserved.
             assert (state.active_reservations, state.admitted_waiter_count) == (1, 0)
             assert state.timeout_count == 0
-            await manager.release(held)
+            await manager.release(LeaseReferenceRequest(lease_id=held.id))
             with anyio.fail_after(5):
                 await admitted.wait()
         state = await _state(manager)
@@ -1700,7 +1705,7 @@ async def test_heartbeats_never_extend_a_finite_deadline(snapshot: ResourceSnaps
         state = await _state(manager)
         assert state.heartbeat_count >= 3
         assert (state.timeout_count, state.queue_depth, state.admitted_waiter_count) == (1, 0, 0)
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
         assert (await _state(manager)).active_reservations == 0
     finally:
         await manager.close()
@@ -1758,7 +1763,7 @@ async def test_omitted_and_none_timeouts_are_reported_and_cancellation_ends_hear
         beats = state.heartbeat_count
         await anyio.sleep(0.2)
         assert (await _state(manager)).heartbeat_count == beats
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
     finally:
         await manager.close()
 
@@ -1849,7 +1854,7 @@ async def test_congested_event_loop_reports_late_heartbeats_without_expiring_wai
             assert state.max_heartbeat_delay_seconds == view.max_heartbeat_delay_seconds
             await _until(manager, lambda state: state.heartbeat_overdue_waiter_count == 0)
             assert not admitted.is_set()
-            await manager.release(held)
+            await manager.release(LeaseReferenceRequest(lease_id=held.id))
             with anyio.fail_after(5):
                 await admitted.wait()
         state = await _state(manager)
@@ -1907,7 +1912,7 @@ async def test_heartbeats_do_not_sample_and_managers_keep_isolated_state(
             )
             assert from_thread.queue_depth == 1
             tasks.cancel_scope.cancel()
-        await first.release(held)
+        await first.release(LeaseReferenceRequest(lease_id=held.id))
     finally:
         await first.close()
         await second.close()
@@ -1947,7 +1952,7 @@ async def test_heartbeats_can_be_disabled_without_fabricated_values(
                 None,
             )
             tasks.cancel_scope.cancel()
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
     finally:
         await manager.close()
 
@@ -2010,7 +2015,7 @@ async def test_many_indefinite_waiters_share_their_own_tasks_and_clean_up(
         beats = state.heartbeat_count
         await anyio.sleep(0.2)
         assert (await _state(manager)).heartbeat_count == beats
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
     finally:
         await manager.close()
 
@@ -2045,7 +2050,7 @@ async def test_cancellation_racing_admission_of_a_heartbeating_waiter_does_not_l
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(waiter)
                 await _until(manager, lambda state: _beats(state) >= 1)
-                await manager.release(held)
+                await manager.release(LeaseReferenceRequest(lease_id=held.id))
                 tasks.cancel_scope.cancel()
             state = await _state(manager)
             # The waiter left exactly once. Either the cancellation won, or the lease was
@@ -2053,14 +2058,14 @@ async def test_cancellation_racing_admission_of_a_heartbeating_waiter_does_not_l
             assert state.queue_depth == 0
             assert state.active_reservations == len(delivered)
             for lease in delivered:
-                await manager.release(lease)
+                await manager.release(LeaseReferenceRequest(lease_id=lease.id))
         state = await _state(manager)
         assert state.admitted_waiter_count + state.cancelled_waiter_count == 10
         assert state.active_reservations == 0
         lease = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate({"memory": "1GB"}))
         )
-        await manager.release(lease)
+        await manager.release(LeaseReferenceRequest(lease_id=lease.id))
     finally:
         await manager.close()
 

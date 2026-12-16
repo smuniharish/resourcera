@@ -7,7 +7,14 @@ outcomes; without feedback, its explicitly configured initial limit remains fixe
 ```python
 import time
 
-from resourcera import RemoteConcurrencyConfig, RemoteOverloadFeedback, RemoteSuccessFeedback
+from resourcera import (
+    FailureFeedback,
+    FailureKind,
+    RemoteConcurrencyConfig,
+    RemoteOverloadFeedback,
+    RemoteOverloadStatus,
+    RemoteSuccessFeedback,
+)
 
 async with manager.remote_concurrency(
     RemoteConcurrencyConfig(key="gateway-primary", initial_concurrency=3, max_concurrency=32)
@@ -18,14 +25,14 @@ async with manager.remote_concurrency(
         if response.status_code in (429, 503):
             remote.report_overload(
                 RemoteOverloadFeedback(
-                    status_code=response.status_code,
+                    status_code=RemoteOverloadStatus(response.status_code),
                     retry_after=response.headers.get("Retry-After"),
                 )
             )
         elif response.is_success:
             remote.report_success(RemoteSuccessFeedback(latency_seconds=time.monotonic() - started))
         else:
-            remote.report_failure(kind="application_error")
+            remote.report_failure(FailureFeedback(kind=FailureKind.APPLICATION_ERROR))
 ```
 
 `report_overload` accepts HTTP 429 or 503, or an explicit timeout, connection
@@ -36,8 +43,10 @@ Repeated overload signals during a cooldown count separately but cause only one
 multiplicative decrease. A healthy observation window with enough successes and
 stable smoothed latency permits one additive increase. Authentication, invalid
 requests and application failures are reported separately and do not halve the
-limit. `report_capacity()` sets or clears an application-supplied ceiling;
-decreases apply immediately and increases remain gradual.
+limit. `report_capacity(CapacityFeedback(capacity=8))` sets an application-supplied
+ceiling, and `report_capacity(CapacityFeedback(capacity=None))` clears it.
+Decreases apply immediately and increases remain gradual. A reported ceiling must
+be at least the controller's configured `min_concurrency`.
 
 When a service reports its own queue wait, pass it as
 `remote_queue_wait_seconds` to `report_success`. Increasing smoothed queue wait
@@ -81,7 +90,7 @@ newest `max_samples` outcomes in memory.
 Decreases are immediate. Overload halves the limit (never below
 `min_concurrency`) once per cooldown and restarts the window with the overload
 as its only outcome, so recovery requires a fresh run of successes.
-`report_capacity()` lowers the limit at once while requests are in flight; they
+`report_capacity(feedback)` lowers the limit at once while requests are in flight; they
 keep running and new requests wait until in-flight work drains below the new
 limit.
 

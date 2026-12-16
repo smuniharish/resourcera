@@ -58,14 +58,15 @@ from resourcera.models import (
     ResourceLease,
     ResourceSnapshot,
     Scope,
-    WorkloadRequirements,
 )
 from resourcera.overhead import OverheadController, OverheadState, managed_size
 from resourcera.remote import RemoteConcurrencyController, _schedule_in_loop
 from resourcera.requests import (
     AdaptiveConcurrencyRequest,
     AdmissionRequest,
+    CapacityRequest,
     ConcurrencyRecommendationRequest,
+    LeaseReferenceRequest,
     RemoteConcurrencyConfig,
     ReservationRequest,
     _Unset,
@@ -73,14 +74,6 @@ from resourcera.requests import (
 from resourcera.telemetry import SystemSampler, Telemetry
 
 _LOG = logging.getLogger(__name__)
-
-
-def _lease_identifier(lease: ResourceLease | str) -> str:
-    value: object = lease.id if isinstance(lease, ResourceLease) else lease
-    if not isinstance(value, str):
-        raise TypeError("lease must be a ResourceLease or a string lease ID")
-    ReservationRequest.validate_lease_id(value)
-    return value
 
 
 async def _portal_call[T](portal: BlockingPortal, operation: Callable[[], Awaitable[T]]) -> T:
@@ -1118,12 +1111,12 @@ class ResourceManager:
             return await _portal_call(self._portal, lambda: operation(runtime))
         return await operation(runtime)
 
-    async def capacity(self, requirements: WorkloadRequirements | None = None) -> CapacityResult:
+    async def capacity(self, request: CapacityRequest) -> CapacityResult:
         """Estimate capacity from the cached snapshot without running discovery."""
-        if requirements is not None and not isinstance(requirements, WorkloadRequirements):
-            raise TypeError("requirements must be a WorkloadRequirements")
+        if not isinstance(request, CapacityRequest):
+            raise TypeError("request must be a CapacityRequest")
         return await self._call_runtime(
-            lambda runtime: runtime.coordinator().capacity(requirements)
+            lambda runtime: runtime.coordinator().capacity(request.requirements)
         )
 
     async def admission_state(self) -> AdmissionState:
@@ -1182,22 +1175,29 @@ class ResourceManager:
                         _LOG.exception("Could not compensate an interrupted reservation attempt")
             raise
 
-    async def reservation(self, lease: ResourceLease | str) -> ResourceLease:
+    async def reservation(self, request: LeaseReferenceRequest) -> ResourceLease:
         """Return the latest owned lease, or report its loss or expiration."""
-        lease_id = _lease_identifier(lease)
-        lease = await self._call_runtime(lambda runtime: runtime.coordinator().inspect(lease_id))
+        if not isinstance(request, LeaseReferenceRequest):
+            raise TypeError("request must be a LeaseReferenceRequest")
+        lease = await self._call_runtime(
+            lambda runtime: runtime.coordinator().inspect(request.lease_id)
+        )
         return lease.model_copy(deep=True)
 
-    async def renew(self, lease: ResourceLease | str) -> ResourceLease:
+    async def renew(self, request: LeaseReferenceRequest) -> ResourceLease:
         """Renew an owned lease before its expiration."""
-        lease_id = _lease_identifier(lease)
-        renewed = await self._call_runtime(lambda runtime: runtime.coordinator().renew(lease_id))
+        if not isinstance(request, LeaseReferenceRequest):
+            raise TypeError("request must be a LeaseReferenceRequest")
+        renewed = await self._call_runtime(
+            lambda runtime: runtime.coordinator().renew(request.lease_id)
+        )
         return renewed.model_copy(deep=True)
 
-    async def release(self, lease: ResourceLease | str) -> None:
+    async def release(self, request: LeaseReferenceRequest) -> None:
         """Release an owned lease; repeating a successful release is harmless."""
-        lease_id = _lease_identifier(lease)
-        await self._call_runtime(lambda runtime: runtime.coordinator().release(lease_id))
+        if not isinstance(request, LeaseReferenceRequest):
+            raise TypeError("request must be a LeaseReferenceRequest")
+        await self._call_runtime(lambda runtime: runtime.coordinator().release(request.lease_id))
 
     def admission(self, request: AdmissionRequest) -> _AdmissionContext:
         """Create a cancellation-safe context for resource-aware work."""
@@ -1223,7 +1223,7 @@ class ResourceManager:
         )
         validate_bounds(request.min_concurrency, maximum)
         snapshot = await self.snapshot()
-        capacity = await self.capacity(request.requirements)
+        capacity = await self.capacity(CapacityRequest(requirements=request.requirements))
         return recommend(
             capacity,
             snapshot,
@@ -1389,7 +1389,7 @@ class _AdmissionContext:
             self._closed = True
             with anyio.CancelScope(shield=True):
                 try:
-                    await self._manager.release(lease)
+                    await self._manager.release(LeaseReferenceRequest(lease_id=lease.id))
                 except (ManagerStateError, ReservationError):
                     _LOG.exception("Could not release a reservation during admission setup")
             if suppressed:
@@ -1408,7 +1408,7 @@ class _AdmissionContext:
         self._closed = True
         with anyio.CancelScope(shield=True):
             try:
-                await self._manager.release(self._lease)
+                await self._manager.release(LeaseReferenceRequest(lease_id=self._lease.id))
             except (ManagerStateError, ReservationError) as error:
                 if exc_type is None or suppressed:
                     raise ReservationError(

@@ -5,6 +5,7 @@ import anyio
 from resourcera import (
     AdmissionRejectedError,
     AdmissionRequest,
+    CapacityRequest,
     ResourceConfig,
     ResourceManager,
     WorkloadRequirements,
@@ -31,7 +32,9 @@ async def main() -> None:
         async with anyio.create_task_group() as tasks:
             for number in range(4):
                 tasks.start_soon(work, number)
-        result = await resources.capacity(WorkloadRequirements(memory="8MiB"))
+        result = await resources.capacity(
+            CapacityRequest(requirements=WorkloadRequirements(memory="8MiB"))
+        )
         print("Current estimated concurrency:", result.max_concurrency)
 
 

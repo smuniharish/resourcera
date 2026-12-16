@@ -10,11 +10,19 @@ from refresh_engine import InMemoryStateStore
 from resourcera import (
     AdaptiveConcurrencyRequest,
     AdmissionRequest,
+    CapacityFeedback,
+    CapacityRequest,
     ConcurrencyController,
     ConcurrencyRecommendationRequest,
+    FailureFeedback,
+    FailureKind,
+    LeaseReferenceRequest,
     ManagerStateError,
+    OverloadFeedback,
     RemoteConcurrencyConfig,
     RemoteOverloadFeedback,
+    RemoteOverloadReason,
+    RemoteOverloadStatus,
     RemoteSuccessFeedback,
     ReservationRequest,
     ResourceManager,
@@ -77,6 +85,10 @@ def test_config_rejects_unbounded_or_unknown_values() -> None:
         ResourceConfig(cpu_memory_interval_seconds=float("inf"))
     with pytest.raises(ValidationError):
         ResourceConfig.model_validate({"undeclared_setting": True})
+    with pytest.raises(ValidationError, match="overhead_policy"):
+        ResourceConfig.model_validate({"overhead_policy": "strict"})
+    with pytest.raises(ValidationError, match="sampling"):
+        ResourceConfig.model_validate({"sampling": "hybrid"})
 
 
 def test_sqlite_busy_timeout_is_finite_and_configurable() -> None:
@@ -118,7 +130,58 @@ def test_remote_overload_rejects_coerced_status_codes() -> None:
     for value in (429.0, True, "429"):
         with pytest.raises(ValidationError):
             RemoteOverloadFeedback.model_validate({"status_code": value})
-    assert RemoteOverloadFeedback(status_code=429).status_code == 429
+    feedback = RemoteOverloadFeedback.model_validate({"status_code": 429, "reason": "timeout"})
+    assert feedback.status_code is RemoteOverloadStatus.TOO_MANY_REQUESTS
+    assert feedback.reason is RemoteOverloadReason.TIMEOUT
+    assert RemoteOverloadFeedback.model_validate_json(feedback.model_dump_json()) == feedback
+
+
+def test_operation_input_round_trips() -> None:
+    for request in (
+        CapacityRequest(),
+        CapacityRequest(requirements=WorkloadRequirements(memory="1MiB")),
+        LeaseReferenceRequest(lease_id="a" * 128),
+        OverloadFeedback(reason="Observed pressure."),
+        FailureFeedback(kind=FailureKind.INVALID_REQUEST),
+        CapacityFeedback(capacity=1),
+        CapacityFeedback(capacity=None),
+    ):
+        assert type(request).model_validate_json(request.model_dump_json()) == request
+
+
+@pytest.mark.parametrize(
+    ("model", "data"),
+    [
+        (CapacityRequest, {"requirements": {}}),
+        (CapacityRequest, {"memory": "1MiB"}),
+        (LeaseReferenceRequest, {}),
+        (LeaseReferenceRequest, {"lease_id": 123}),
+        (LeaseReferenceRequest, {"lease_id": ""}),
+        (LeaseReferenceRequest, {"lease_id": "invalid lease"}),
+        (LeaseReferenceRequest, {"lease_id": "lease\n"}),
+        (LeaseReferenceRequest, {"lease_id": "é"}),
+        (LeaseReferenceRequest, {"lease_id": "a" * 129}),
+        (OverloadFeedback, {"reason": "  "}),
+        (FailureFeedback, {}),
+        (FailureFeedback, {"kind": "timeout"}),
+        (CapacityFeedback, {}),
+        (CapacityFeedback, {"capacity": 0}),
+        (CapacityFeedback, {"capacity": True}),
+        (CapacityFeedback, {"capacity": "2"}),
+    ],
+)
+def test_operation_input_validation(
+    model: type[
+        CapacityRequest
+        | LeaseReferenceRequest
+        | OverloadFeedback
+        | FailureFeedback
+        | CapacityFeedback
+    ],
+    data: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate(data)
 
 
 def test_reservation_rejects_coerced_lease_identifiers() -> None:

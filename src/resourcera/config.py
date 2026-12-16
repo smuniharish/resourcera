@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Self
 
 from pydantic import ConfigDict, Field, field_validator
 from pydantic.json_schema import SkipJsonSchema
@@ -20,8 +20,6 @@ class ResourceConfig(_InputModel):
     )
 
     scope: Scope = Scope.MACHINE
-    sampling: Literal["hybrid"] = "hybrid"
-    overhead_policy: Literal["strict"] = "strict"
     # Minimums keep sampling deltas above OS timer/tick resolution (about 10-16 ms)
     # and the 60 overhead buckets at least 1/60 s wide; see configuration docs.
     cpu_memory_interval_seconds: float = Field(default=2.0, ge=0.05, strict=True)
@@ -29,6 +27,10 @@ class ResourceConfig(_InputModel):
     sample_process_connections: bool = Field(default=False, strict=True)
     inventory_interval_seconds: float = Field(default=300.0, ge=1, strict=True)
     provider_timeout_seconds: float = Field(default=5.0, gt=0, strict=True)
+    provider_stdout_limit_bytes: int = Field(
+        default=1024 * 1024, gt=0, le=16 * 1024 * 1024, strict=True
+    )
+    provider_stderr_limit_bytes: int = Field(default=64 * 1024, gt=0, le=1024 * 1024, strict=True)
     cpu_budget_fraction: float = Field(default=0.01, gt=0, le=1, strict=True)
     cpu_budget_window_seconds: float = Field(default=60.0, ge=1, strict=True)
     managed_state_budget_bytes: int = Field(default=16 * 1024 * 1024, gt=0, strict=True)

@@ -5,7 +5,7 @@ CPU is expressed in CPU equivalents; memory accepts values such as `"1GiB"`;
 disk and network demands are bytes per second. Accelerator memory is per device.
 Profile names label workloads but do not infer demands.
 
-`await manager.capacity(requirements)` provides `max_concurrency`,
+`await manager.capacity(CapacityRequest(requirements=requirements))` provides `max_concurrency`,
 `limiting_resource`, and assumptions. `max_concurrency=None` means capacity is
 unknown; zero means known capacity is exhausted. Disk and network capacity
 estimates require explicit throughput ceilings in `ResourceConfig`.
@@ -24,11 +24,14 @@ Its `slot()` holds a permit and a lease, and its
 `run_sync(SyncCall(executor=executor, function=fn, args=args))` releases capacity
 only after the callable finishes.
 Limits drop immediately, rise slowly, hold while capacity is unknown, and never
-cancel admitted work. `signal_overload()` halves the limit after local resource
-overload. Use a separate remote controller for HTTP 429 and remote timeouts. Inspect `controller.state` for the limit,
+cancel admitted work. `signal_overload(OverloadFeedback())` halves the limit after local resource
+overload. Use a separate remote controller for HTTP 429 and remote timeouts.
+Send remote feedback as `RemoteSuccessFeedback`, `RemoteOverloadFeedback`,
+`FailureFeedback`, or `CapacityFeedback`, as appropriate. Inspect `controller.state` for the limit,
 counts, reason, and bounded history.
 
-`reserve`, `renew`, `reservation`, and `release` operate on standalone leases.
+`reserve` creates a standalone lease. Pass `LeaseReferenceRequest(lease_id=lease.id)`
+to `renew`, `reservation`, and `release`.
 Default claims coordinate only the current interpreter. An explicit shared SQLite
 database coordinates cooperating processes on the same machine and local
 filesystem; it is not distributed coordination, authentication, or OS isolation.

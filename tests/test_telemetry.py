@@ -85,6 +85,44 @@ def test_disk_latency_uses_valid_counter_deltas(monkeypatch: pytest.MonkeyPatch)
     assert "disk counters failed" in (error.detail or "")
 
 
+def test_network_counter_reset_preserves_link_probe_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _isolate_optional_probes(monkeypatch)
+    counters = SimpleNamespace(
+        bytes_sent=100,
+        bytes_recv=200,
+        packets_sent=5,
+        packets_recv=10,
+        errin=0,
+        errout=0,
+        dropin=0,
+        dropout=0,
+    )
+
+    def denied() -> None:
+        raise PermissionError("interface statistics denied")
+
+    monkeypatch.setattr(psutil, "net_if_stats", denied)
+    monkeypatch.setattr(psutil, "net_io_counters", lambda pernic=False: {"eth0": counters})
+    sampler = SystemSampler(ResourceConfig())
+
+    def interface(at: float):
+        return sampler._sample_io(SampleClock(datetime.now(UTC), at), optional=False)[1][0]
+
+    first = interface(100)
+    assert first.sent_bytes_per_second.measurement_status is MetricStatus.UNAVAILABLE
+    assert first.link_speed_bps.measurement_status is MetricStatus.ERROR
+    assert "interface statistics denied" in (first.link_speed_bps.detail or "")
+    counters.bytes_sent = 20
+    counters.bytes_recv = 240
+    reset = interface(102)
+    assert reset.sent_bytes_per_second.measurement_status is MetricStatus.UNAVAILABLE
+    assert reset.received_bytes_per_second.value == 20
+    counters.bytes_sent = 30
+    assert interface(104).sent_bytes_per_second.value == 5
+
+
 def _isolate_optional_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(psutil, "disk_partitions", lambda all=False: [])
     monkeypatch.setattr(psutil, "disk_io_counters", lambda: None)

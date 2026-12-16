@@ -1,16 +1,17 @@
 # Reservations and coordination
 
 `await manager.reserve(ReservationRequest(requirements=requirements))` returns a `ResourceLease`.
-`await manager.renew(lease)`, `await manager.reservation(lease)`, and
-`await manager.release(lease)` renew, inspect, and release it. Release is
+Build `reference = LeaseReferenceRequest(lease_id=lease.id)` and pass it to
+`await manager.renew(reference)`, `await manager.reservation(reference)`, or
+`await manager.release(reference)` to renew, inspect, or release it. Release is
 idempotent. Supplying the same `lease_id` and requirements while a lease is active
 returns the same lease; a conflicting owner or request is rejected.
-Explicit IDs contain 1-128 ASCII letters, digits, `.`, `_`, or `-`. Inspection,
-renewal, and release accept either a lease or a valid ID and reject invalid types
-or identifiers.
+Explicit IDs contain 1-128 ASCII letters, digits, `.`, `_`, or `-`.
 
-Leases have an owner, ID, expiration, and optional automatic renewal. One bounded
-supervisor renews a manager's active leases. Set `auto_renew=False` only if the
+Leases have an owner, ID, expiration, and optional automatic renewal.
+`ResourceConfig.lease_duration_seconds` sets the lease lifetime after acquisition
+or renewal (default 30 seconds; minimum 0.3 seconds). One bounded supervisor
+renews a manager's active leases. Set `auto_renew=False` only if the
 application will renew before expiry. Expired leases are not revived. The reported
 wall-clock expiration is informational; enforcement uses the system-wide monotonic
 clock and an OS boot identity.

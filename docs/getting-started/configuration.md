@@ -49,6 +49,13 @@ the strict overhead policy then slows sampling. Other durations, such as
 `provider_timeout_seconds` and remote controller windows, must be finite and
 positive.
 
+Provider and inventory subprocesses have independent transient output limits:
+`provider_stdout_limit_bytes` defaults to 1 MiB (maximum 16 MiB), and
+`provider_stderr_limit_bytes` defaults to 64 KiB (maximum 1 MiB). Both accept
+positive integer byte counts. A worker exceeding either limit fails explicitly.
+These limits do not use `managed_state_budget_bytes`, which accounts for
+retained monitoring state rather than subprocess output.
+
 Set `coordination_database` to an **absolute local file path** to enable
 cooperating-process SQLite leases. `sqlite_busy_timeout_seconds` (default 5)
 sets how long SQLite's busy handler retries a lock before the operation fails.

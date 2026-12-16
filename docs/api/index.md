@@ -14,19 +14,35 @@ installed distribution version.
 
 ## Operation inputs
 
+::: resourcera.requests.CapacityRequest
+
 ::: resourcera.requests.AdmissionRequest
 
 ::: resourcera.requests.ReservationRequest
 
+::: resourcera.requests.LeaseReferenceRequest
+
 ::: resourcera.requests.ConcurrencyRecommendationRequest
 
 ::: resourcera.requests.AdaptiveConcurrencyRequest
+
+::: resourcera.requests.OverloadFeedback
 
 ::: resourcera.requests.RemoteConcurrencyConfig
 
 ::: resourcera.requests.RemoteSuccessFeedback
 
 ::: resourcera.requests.RemoteOverloadFeedback
+
+::: resourcera.requests.RemoteOverloadReason
+
+::: resourcera.requests.RemoteOverloadStatus
+
+::: resourcera.requests.FailureFeedback
+
+::: resourcera.requests.FailureKind
+
+::: resourcera.requests.CapacityFeedback
 
 ::: resourcera.requests.SyncCall
 

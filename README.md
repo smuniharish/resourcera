@@ -68,6 +68,7 @@ import anyio
 from resourcera import (
     AdmissionRejectedError,
     AdmissionRequest,
+    CapacityRequest,
     ResourceConfig,
     ResourceManager,
     Scope,
@@ -82,6 +83,8 @@ async def main():
         snapshot = await resources.snapshot()
         memory = snapshot.memory.available_bytes
         print("Available memory:", memory.value, memory.unit, memory.status.value)
+        estimate = await resources.capacity(CapacityRequest(requirements=requirements))
+        print("Estimated workload capacity:", estimate.max_concurrency)
 
         try:
             async with resources.admission(AdmissionRequest(requirements=requirements)) as decision:
@@ -146,7 +149,9 @@ accelerator capabilities and their limitations are described in the
 
 The repository includes two optional [Agent Skills](https://github.com/smuniharish/resourcera/tree/main/skills):
 `resourcera` for using the public API safely, and `resourcera-provider` for
-building isolated accelerator providers. They are instructions for compatible
+building [trusted accelerator providers](https://resourcera.readthedocs.io/en/latest/guide/custom-providers/).
+Provider subprocesses are not security sandboxes; install and run only providers
+you trust. The skills are instructions for compatible
 coding agents, not runtime dependencies. See the
 [installation guide](https://resourcera.readthedocs.io/en/latest/agent-skills/install/).
 

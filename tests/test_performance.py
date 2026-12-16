@@ -6,7 +6,13 @@ import anyio
 import psutil
 import pytest
 
-from resourcera import AdmissionRequest, ResourceConfig, ResourceManager, WorkloadRequirements
+from resourcera import (
+    AdmissionRequest,
+    CapacityRequest,
+    ResourceConfig,
+    ResourceManager,
+    WorkloadRequirements,
+)
 from resourcera.models import ResourceSnapshot
 
 
@@ -153,5 +159,7 @@ async def test_concurrent_work_never_exceeds_admission_limit(snapshot: ResourceS
         assert completed == 20
         assert 1 <= peak <= config.max_concurrency
         assert (
-            await manager.capacity(WorkloadRequirements.model_validate({"memory": "10MB"}))
+            await manager.capacity(
+                CapacityRequest(requirements=WorkloadRequirements(memory="10MB"))
+            )
         ).max_concurrency == 4

@@ -132,6 +132,34 @@ def test_sqlite_lock_failure_preserves_existing_lease(
         store.release("owner", ("lease",))
 
 
+def test_sqlite_failed_multi_delete_rolls_back_and_recovers(
+    snapshot: ResourceSnapshot, tmp_path: Path
+) -> None:
+    path = tmp_path / "rollback.sqlite"
+    store = ReservationStore(
+        ResourceConfig(coordination_database=path, max_concurrency=2, lease_duration_seconds=60)
+    )
+    store.initialize()
+    request = WorkloadRequirements(memory="100MB")
+    leases = ("first", "second")
+    for lease_id in leases:
+        decision, lease, created = store.acquire(snapshot, request, "owner", lease_id)
+        assert decision.accepted and lease is not None and created
+    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
+        connection.execute(
+            "CREATE TRIGGER reject_second_delete BEFORE DELETE ON resourcera_leases "
+            "WHEN (SELECT count(*) FROM resourcera_leases) = 1 "
+            "BEGIN SELECT RAISE(ABORT, 'second delete denied'); END"
+        )
+        with pytest.raises(ReservationError, match="second delete denied"):
+            store.release("owner", leases)
+        ids = connection.execute("SELECT id FROM resourcera_leases ORDER BY id").fetchall()
+        assert ids == [("first",), ("second",)]
+        connection.execute("DROP TRIGGER reject_second_delete")
+    assert store.release("owner", leases) == frozenset(leases)
+    assert store.capacity(snapshot, request).max_concurrency == 2
+
+
 def test_sqlite_busy_timeout_waits_for_a_released_lock(
     snapshot: ResourceSnapshot, tmp_path: Path
 ) -> None:

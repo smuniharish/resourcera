@@ -15,10 +15,13 @@ import resourcera.concurrency as concurrency_module
 from resourcera import (
     AdaptiveConcurrencyRequest,
     AdmissionRejectedError,
+    CapacityRequest,
     ConcurrencyController,
     ConcurrencyRecommendationRequest,
     ConcurrencyState,
+    LeaseReferenceRequest,
     ManagerStateError,
+    OverloadFeedback,
     ReservationError,
     ReservationRequest,
     ResourceConfig,
@@ -150,7 +153,7 @@ async def test_recommendation_uses_capacity_bounds_and_reservations(
             )
         )
         assert reduced.recommended_limit == 2
-        await manager.release(lease)
+        await manager.release(LeaseReferenceRequest(lease_id=lease.id))
 
         none_left = await manager.recommend_concurrency(
             ConcurrencyRecommendationRequest(
@@ -553,7 +556,9 @@ async def test_slots_hold_leases_and_reduced_limits_do_not_cancel_work(
                     group.start_soon(work, index)
                 await eventually(lambda: controller.state.active_count == 2)
                 assert (
-                    await manager.capacity(WorkloadRequirements.model_validate(MEMORY))
+                    await manager.capacity(
+                        CapacityRequest(requirements=WorkloadRequirements.model_validate(MEMORY))
+                    )
                 ).max_concurrency == 1
 
                 use(manager, with_memory(snapshot, GB))
@@ -563,7 +568,7 @@ async def test_slots_hold_leases_and_reduced_limits_do_not_cancel_work(
                 assert state.available_permits == 0
                 assert (state.history[-1].previous_limit, state.history[-1].new_limit) == (3, 2)
 
-                controller.signal_overload("timeouts increased")
+                controller.signal_overload(OverloadFeedback(reason="timeouts increased"))
                 assert controller.current_limit == 1
                 assert controller.state.active_count == 2
 
@@ -574,7 +579,9 @@ async def test_slots_hold_leases_and_reduced_limits_do_not_cancel_work(
             assert sorted(finished) == [0, 1, 2]
             assert controller.state.active_count == 0
             assert (
-                await manager.capacity(WorkloadRequirements.model_validate(MEMORY))
+                await manager.capacity(
+                    CapacityRequest(requirements=WorkloadRequirements.model_validate(MEMORY))
+                )
             ).max_concurrency == 1
     finally:
         await manager.close()
@@ -612,11 +619,15 @@ async def test_increases_need_hysteresis_and_the_adjustment_interval(
             assert state.limiting_resource == "requested_maximum"
             assert [item.new_limit for item in state.history] == [2, 4, 5]
 
-            controller.signal_overload("remote service returned HTTP 429")
+            with pytest.raises(TypeError, match="OverloadFeedback"):
+                controller.signal_overload("timeouts increased")  # type: ignore[arg-type]
+            assert controller.current_limit == 5
+
+            controller.signal_overload(OverloadFeedback(reason="remote service returned HTTP 429"))
             assert controller.current_limit == 2
             assert "HTTP 429" in controller.state.adjustment_reason
-            controller.signal_overload()
-            controller.signal_overload()
+            controller.signal_overload(OverloadFeedback())
+            controller.signal_overload(OverloadFeedback())
             assert controller.current_limit == 1
 
             use(manager, with_memory(snapshot, 0))
@@ -898,7 +909,7 @@ async def test_controller_admission_timeout_is_independently_configurable(
                 assert timed_out.value.timed_out
                 assert not finished.is_set()
                 assert (await manager.admission_state()).queue_depth == 1
-                await manager.release(held)
+                await manager.release(LeaseReferenceRequest(lease_id=held.id))
                 with anyio.fail_after(2):
                     await finished.wait()
             assert controller.state.available_permits == 1
@@ -986,11 +997,11 @@ async def test_controller_close_cancels_indefinite_admission_wait(
             await eventually(lambda: bool(errors))
             assert controller.state.available_permits == 1
             assert controller.state.active_count == 0
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
         replacement = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate(MEMORY))
         )
-        await manager.release(replacement)
+        await manager.release(LeaseReferenceRequest(lease_id=replacement.id))
     finally:
         await manager.close()
 
@@ -1030,11 +1041,11 @@ async def test_cancel_during_admission_releases_controller_permit(
                     await done.wait()
             assert controller.state.available_permits == 1
             assert controller.state.active_count == 0
-        await manager.release(held)
+        await manager.release(LeaseReferenceRequest(lease_id=held.id))
         replacement = await manager.reserve(
             ReservationRequest(requirements=WorkloadRequirements.model_validate(MEMORY))
         )
-        await manager.release(replacement)
+        await manager.release(LeaseReferenceRequest(lease_id=replacement.id))
     finally:
         await manager.close()
 
@@ -1723,7 +1734,9 @@ async def test_many_tasks_across_controllers_do_not_leak_permits_or_leases(
                 assert state.available_permits == state.current_limit
                 assert len(state.history) <= manager.config.concurrency_history_size
         assert (
-            await manager.capacity(WorkloadRequirements.model_validate(small))
+            await manager.capacity(
+                CapacityRequest(requirements=WorkloadRequirements.model_validate(small))
+            )
         ).max_concurrency == manager.config.max_concurrency
     finally:
         await manager.close()
@@ -1743,7 +1756,7 @@ async def test_adjustment_overhead_and_history_are_bounded(snapshot: ResourceSna
             controller._clock = lambda: now[0]
             started = time.perf_counter()
             for _ in range(20):
-                controller.signal_overload()
+                controller.signal_overload(OverloadFeedback())
                 now[0] += 60
                 await controller.adjust()
                 await controller.adjust()
@@ -1840,7 +1853,7 @@ async def test_run_sync_holds_the_reservation_until_a_cancelled_worker_finishes(
             )
         ) as controller:
             with pytest.raises(RuntimeError, match="from_thread"):
-                await anyio.to_thread.run_sync(controller.signal_overload)
+                await anyio.to_thread.run_sync(controller.signal_overload, OverloadFeedback())
             async with anyio.create_task_group() as group:
                 running = anyio.CancelScope()
                 queued = anyio.CancelScope()
@@ -1942,7 +1955,7 @@ def _owner_only_adaptive_calls(
         return controller.current_limit
 
     async def overload() -> None:
-        controller.signal_overload()
+        controller.signal_overload(OverloadFeedback())
 
     async def slot() -> None:
         async with controller.slot():
@@ -2061,7 +2074,7 @@ async def test_adaptive_controller_operations_work_on_the_owning_loop(
             assert adjusted.current_limit == controller.current_limit == initial
             async with controller.slot():
                 assert controller.state.active_count == 1
-            controller.signal_overload("test overload")
+            controller.signal_overload(OverloadFeedback(reason="test overload"))
             state = controller.state
             assert state.current_limit == initial // 2
             assert state.history[-1].previous_limit == initial

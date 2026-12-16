@@ -8,6 +8,7 @@ from resourcera import (
     RemoteConcurrencyConfig,
     RemoteConcurrencyController,
     RemoteOverloadFeedback,
+    RemoteOverloadStatus,
     RemoteSuccessFeedback,
     ResourceManager,
 )
@@ -29,7 +30,9 @@ async def main() -> None:
                 started = time.monotonic()
                 await anyio.lowlevel.checkpoint()
                 if controller.key == "gateway-a" and index == 0:
-                    controller.report_overload(RemoteOverloadFeedback(status_code=429))
+                    controller.report_overload(
+                        RemoteOverloadFeedback(status_code=RemoteOverloadStatus.TOO_MANY_REQUESTS)
+                    )
                 else:
                     controller.report_success(
                         RemoteSuccessFeedback(latency_seconds=time.monotonic() - started)

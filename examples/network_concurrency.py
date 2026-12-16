@@ -5,6 +5,7 @@ import anyio
 from resourcera import (
     AdaptiveConcurrencyRequest,
     AdmissionRejectedError,
+    OverloadFeedback,
     ResourceConfig,
     ResourceManager,
     WorkloadRequirements,
@@ -58,7 +59,9 @@ async def main() -> None:
                 tasks.start_soon(request, number)
 
         # Report local pressure here; remote feedback uses a separate controller.
-        controller.signal_overload("The local network workload is overloaded.")
+        controller.signal_overload(
+            OverloadFeedback(reason="The local network workload is overloaded.")
+        )
         print("Limit after overload feedback:", controller.current_limit)
 
 

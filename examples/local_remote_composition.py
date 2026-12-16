@@ -11,6 +11,7 @@ from resourcera import (
     RemoteConcurrencyController,
     RemoteConcurrencyRejectedError,
     RemoteOverloadFeedback,
+    RemoteOverloadStatus,
     RemoteSuccessFeedback,
     ResourceManager,
     WorkloadRequirements,
@@ -39,7 +40,9 @@ async def call(manager: ResourceManager, remote: RemoteConcurrencyController, in
             started = time.monotonic()
             status = await fake_endpoint(index)
             if status in (429, 503):
-                remote.report_overload(RemoteOverloadFeedback(status_code=status))
+                remote.report_overload(
+                    RemoteOverloadFeedback(status_code=RemoteOverloadStatus(status))
+                )
             else:
                 remote.report_success(
                     RemoteSuccessFeedback(latency_seconds=time.monotonic() - started)

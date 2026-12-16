@@ -5,6 +5,7 @@ import anyio
 from resourcera import (
     AdaptiveConcurrencyRequest,
     AdmissionRejectedError,
+    OverloadFeedback,
     ResourceConfig,
     ResourceManager,
     WorkloadRequirements,
@@ -35,7 +36,7 @@ async def main() -> None:
         except AdmissionRejectedError as error:
             print("Admission rejected:", error.decision.reason)
 
-        controller.signal_overload("Local resource pressure was observed.")
+        controller.signal_overload(OverloadFeedback(reason="Local resource pressure was observed."))
         state = await controller.adjust()
         for adjustment in state.history:
             print(

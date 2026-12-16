@@ -15,7 +15,6 @@ async def main() -> None:
         print("Snapshots update asynchronously at the configured sampling intervals.")
         print("CPU metric status:", second.cpu.utilization_percent.status.value)
         print("Disk rate status:", second.disk.read_bytes_per_second.status.value)
-        print("Sampling policy:", resources.config.sampling)
 
 
 if __name__ == "__main__":

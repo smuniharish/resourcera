@@ -1,5 +1,7 @@
 # Hybrid sampling and strict overhead
 
+Strict overhead protection is always active; it is not a selectable policy.
+
 CPU and memory are periodically sampled; disk/network rates use a slower interval;
 inventory is refreshed through refresh-engine. Linux link-change events can trigger
 inventory refresh when the netlink interface is available; other situations use

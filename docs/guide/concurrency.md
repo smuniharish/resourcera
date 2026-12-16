@@ -130,7 +130,7 @@ The controller adjusts within the configured bounds:
 - **Unknown or stale capacity.** The limit is held; it is never treated as
   unlimited. Admission rejects work that needs an unmeasurable dimension, so slots
   fail with `AdmissionRejectedError` until the measurement is usable.
-- **Overload feedback.** `controller.signal_overload(reason)` halves the limit
+- **Overload feedback.** `controller.signal_overload(OverloadFeedback(reason=reason))` halves the limit
   immediately when the application observes local resource overload. For remote
   service feedback, use a separate [remote controller](remote-concurrency.md).
   It is owner-only; see [Event-loop ownership](#event-loop-ownership).
@@ -185,7 +185,7 @@ This contract applies to adaptive controllers and to
   loops race to first use, exactly one becomes the owner and the others are
   rejected. The owner never changes.
 - **Owner-only operations.** For adaptive controllers: reading `state` or
-  `current_limit`, `adjust()`, `signal_overload()`, entering and leaving slots,
+  `current_limit`, `adjust()`, `signal_overload(feedback)`, entering and leaving slots,
   and leaving the controller context. A call from another thread, from another
   event loop (including a later loop on the same thread), from outside any event
   loop, or after the owning loop has ended raises `RuntimeError` and changes
@@ -197,7 +197,7 @@ This contract applies to adaptive controllers and to
   new controller for each new event loop.
 - **Worker threads.** Marshal owner-only calls onto the owning loop with
   `anyio.from_thread.run_sync`, for example
-  `anyio.from_thread.run_sync(controller.signal_overload)`.
+  `anyio.from_thread.run_sync(controller.signal_overload, OverloadFeedback())`.
 - **Shutdown.** `manager.close()` may be called on another thread or event loop.
   Once shutdown reaches the manager's owner loop, it marks its controllers
   closed and schedules waiter cancellation on each controller's owning loop.

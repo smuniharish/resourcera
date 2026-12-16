@@ -5,6 +5,10 @@ decision contains the request, capacity estimate, limiting resource, freshness,
 margin, policy, reason, and lease ID. Insufficient or unknown capacity raises
 `AdmissionRejectedError`, whose `decision` explains the rejection.
 
+For work that cannot use an admission context, acquire a standalone lease with
+`reserve(ReservationRequest(...))` and manage it with a
+`LeaseReferenceRequest(lease_id=lease.id)`; see [lease coordination](coordination.md).
+
 ```python
 from resourcera import (
     AdmissionReasonCode,
